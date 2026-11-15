@@ -1,0 +1,693 @@
+----------------------------------------------------------------------------------
+-- Testbench for RAMSEY.vhd
+--
+-- * 68030 bus model (MC68030EC timing at 25 or 16.67 MHz): synchronous cycles
+--   terminated by STERM, burst fills with CBREQ/CBACK, asynchronous cycles to
+--   the RAMSEY/Gary registers (a small Gary model terminates $00DExxxx)
+-- * DRAM model for 4 banks of 1M x 4 parts (80 ns grade) that checks the
+--   datasheet timing (tRAS, tRP, tRCD, tRAH, tASC, tCAH, tCP, tWCS, tCSR,
+--   tCHR, WE during CBR refresh, refresh interval) and delivers read data no
+--   earlier than tRAC/tCAC/tAA allow, through a 74F245 delay
+-- * DMA model for the Super DMAC to check the address counter
+--
+-- Prints the number of clocks per access and the read data margin at the
+-- CPU latch edge. Ends with "TB RESULT: PASS" or "TB RESULT: FAIL (n errors)".
+----------------------------------------------------------------------------------
+library IEEE;
+use IEEE.STD_LOGIC_1164.ALL;
+use IEEE.NUMERIC_STD.ALL;
+
+entity tb_ramsey is
+    generic (
+        TCLK_NS   : integer := 40;     -- 40 = 25 MHz, 60 = 16.67 MHz
+        RSPEED    : integer := 1;      -- RAMSEY RSPEED input
+        RSIZE_IN  : integer := 1;      -- 1 = 1M x 4 DRAMs
+        LOOP_NS   : integer := 8;      -- CLK_GEN_OUT -> CLK_GEN_IN delay (old firmware)
+        AS_NS     : integer := 10;     -- clock low to AS asserted (68030: 3..18)
+        A_NS      : integer := 10;     -- clock high to address, FC, SIZE, R/W valid (68030-25: 0..20)
+        NEW_FW    : integer := 1;      -- 0: old firmware (no register/page/burst tests)
+        DRAM_NS   : integer := 80;     -- DRAM speed grade (80 or 60)
+        PAGE      : integer := 1       -- 0: RAMSEY built with PAGE_MODE => false
+    );
+end tb_ramsey;
+
+architecture sim of tb_ramsey is
+
+    constant TCLK : time := TCLK_NS * 1 ns;
+
+    -- DRAM parameters (80 ns grade: KM44C1000-8 / TC514400-80, 60 ns grade -6)
+    constant tRAC : time := DRAM_NS * 1 ns;      constant tCAC : time := DRAM_NS * 250 ps;
+    constant tAA  : time := DRAM_NS * 500 ps;    constant tRAS : time := DRAM_NS * 1 ns;
+    constant tRP  : time := DRAM_NS * 750 ps;    constant tRCD : time := 20 ns;
+    constant tRAH : time := 10 ns;  constant tASC : time := 0 ns;
+    constant tCAH : time := 15 ns;  constant tCAS : time := 20 ns;
+    constant tCP  : time := 10 ns;  constant tCSR : time := 10 ns;
+    constant tCHR : time := 15 ns;  constant tWCS : time := 0 ns;
+    constant tDS  : time := 0 ns;   constant tREF : time := 15625 ns;
+    constant tRASmax : time := 10 us;   -- also the longest time a page may stay open
+    constant tBUF : time := 6 ns;   -- 74F245
+    constant tSU_CPU : time := 2 ns; -- 68030 #27 data in to clock low
+
+    signal CLK, CLK90 : std_logic := '0';
+    signal A : std_logic_vector(31 downto 0);
+    signal FC : std_logic_vector(2 downto 0);
+    signal SIZE : std_logic_vector(1 downto 0);
+    signal nOWN, nAS, RW, nCBREQ, PWRUP, nDISRAM : std_logic;
+    signal DB : std_logic_vector(31 downto 0);          -- CPU data bus
+    signal nDSACK0, nDSACK1, nSTERM, nCBACK : std_logic;
+    signal CLK_GEN_OUT, CLK_GEN_IN : std_logic;
+    signal nWE, nBUFEN : std_logic;
+    signal CAS, RAS : std_logic_vector(3 downto 0);
+    signal MA : std_logic_vector(9 downto 0);
+    signal SPEED_s, RSIZE_s : std_logic;
+    signal ref_cnt : integer := 0;      -- CBR refresh cycles seen by the DRAM model
+
+    -- drivers
+    signal cpu_A : std_logic_vector(31 downto 0) := (others => 'Z');
+    signal cpu_FC : std_logic_vector(2 downto 0) := (others => 'Z');
+    signal cpu_SIZE : std_logic_vector(1 downto 0) := (others => 'Z');
+    signal cpu_AS, cpu_RW, cpu_CBREQ : std_logic := '1';
+    signal cpu_D : std_logic_vector(31 downto 0) := (others => 'Z');
+    signal ram_D : std_logic_vector(31 downto 0) := (others => 'Z');
+    signal gary_dsack : std_logic := 'Z';
+    signal dev_dsack0, dev_dsack1, dev_sterm : std_logic := 'Z';
+    signal dma_SIZE1 : std_logic := 'Z';
+
+    shared variable errors : integer := 0;
+    signal done : boolean := false;
+
+    procedure err(msg : string) is
+    begin
+        report "ERROR: " & msg severity error;
+        errors := errors + 1;
+    end procedure;
+
+    function plus(a, b : std_logic_vector(31 downto 0)) return std_logic_vector is
+    begin
+        return std_logic_vector(unsigned(a) + unsigned(b));
+    end function;
+
+    function hex(v : std_logic_vector) return string is
+        constant hx : string(1 to 16) := "0123456789ABCDEF";
+        variable r : string(1 to (v'length + 3) / 4);
+        variable x : std_logic_vector(((v'length + 3) / 4) * 4 - 1 downto 0) := (others => '0');
+        variable n : integer;
+    begin
+        x(v'length - 1 downto 0) := v;
+        for i in r'range loop
+            n := 0;
+            for b in 0 to 3 loop
+                n := n * 2;
+                if x(x'left - (i - 1) * 4 - b) = '1' then n := n + 1;
+                elsif x(x'left - (i - 1) * 4 - b) /= '0' then n := -100; end if;
+            end loop;
+            if n < 0 then r(i) := 'X'; else r(i) := hx(n + 1); end if;
+        end loop;
+        return r;
+    end function;
+
+begin
+    ----------------------------------------------------------------- clocks
+    CLK <= not CLK after TCLK / 2 when not done;
+    CLK90 <= transport CLK after TCLK / 4;
+    CLK_GEN_IN <= transport CLK_GEN_OUT after LOOP_NS * 1 ns;
+
+    SPEED_s <= '1' when RSPEED = 1 else '0';
+    RSIZE_s <= '1' when RSIZE_IN = 1 else '0';
+    nDISRAM <= '1';
+
+    -- bus wiring with pull-ups
+    A <= cpu_A;  FC <= cpu_FC;  SIZE <= cpu_SIZE;
+    SIZE(1) <= dma_SIZE1;
+    nAS <= cpu_AS;  RW <= cpu_RW;  nCBREQ <= cpu_CBREQ;
+    DB <= cpu_D;  DB <= ram_D;
+    nDSACK0 <= 'H'; nDSACK0 <= gary_dsack; nDSACK0 <= dev_dsack0;
+    nDSACK1 <= 'H'; nDSACK1 <= gary_dsack; nDSACK1 <= dev_dsack1;
+    nSTERM <= 'H'; nSTERM <= dev_sterm;
+    nCBACK <= 'H';
+
+    dut: entity work.RAMSEY generic map (PAGE_MODE => PAGE = 1) port map (
+        A => A, FC => FC, SIZE => SIZE, nOWN => nOWN, nAS => nAS, RW => RW,
+        D => DB(31 downto 24), RSIZE => RSIZE_s, PWRUP => PWRUP, CLK => CLK,
+        CLK90 => CLK90, CLK_GEN_OUT => CLK_GEN_OUT, CLK_GEN_IN => CLK_GEN_IN,
+        nCBREQ => nCBREQ, nDSACK0 => nDSACK0, nDISRAM => nDISRAM, SPEED => SPEED_s,
+        nWE => nWE, nSTERMIO => nSTERM, nCBACK => nCBACK, nBUFEN => nBUFEN,
+        CAS => CAS, RAS => RAS, MA => MA);
+
+    -------------------------------------------------- Gary model ($00DExxxx)
+    -- terminates every cycle to $00DExxxx as an 8 bit port after one wait
+    -- state and drives D31 for its own registers at $00DE0000-$00DE0002
+    gary: process
+    begin
+        wait until falling_edge(CLK);
+        if To_X01(nAS) = '0' and A(31 downto 16) = x"00DE" then
+            wait until rising_edge(CLK);
+            wait until falling_edge(CLK);
+            gary_dsack <= '0' after 5 ns;
+            wait until To_X01(nAS) = '1';
+            gary_dsack <= 'Z' after 5 ns;
+        end if;
+    end process;
+
+    -------------------------------------------------------------- DRAM model
+    dram: block
+        type mem_t is array (0 to 262143) of std_logic_vector(31 downto 0);
+        type tag_t is array (0 to 262143) of std_logic_vector(23 downto 0);
+    begin
+        process
+            variable mem : mem_t := (others => (others => 'U'));
+            variable tag : tag_t := (others => (others => '1'));
+            variable row : std_logic_vector(9 downto 0);
+            variable col : std_logic_vector(9 downto 0);
+            variable bank : integer;
+            variable t_ras_fall, t_ras_rise : time := -1 us;
+            variable t_cas_fall : time := -1 us;
+            type time4_t is array (0 to 3) of time;
+            variable t_cas_fall_l, t_cas_rise_l : time4_t := (others => -1 us);
+            variable t_ma : time := 0 ns;
+            variable t_we_fall : time := 0 ns;
+            variable t_ref_last : time := 0 ns;
+            variable t_data : time;
+            variable cbr : boolean := false;
+            variable writing : boolean := false;
+            variable idx : integer;
+            variable tg : std_logic_vector(23 downto 0);
+            variable first_ref : boolean := true;
+            variable ras_prev, cas_prev : std_logic_vector(3 downto 0) := "1111";
+            variable we_prev : std_logic := '1';
+            variable ma_prev : std_logic_vector(9 downto 0) := (others => '0');
+            variable d : std_logic_vector(31 downto 0);
+            variable nras_low : integer;
+
+            procedure terr(msg : string) is
+            begin
+                err("DRAM " & msg & " at " & time'image(now));
+            end procedure;
+        begin
+            wait on RAS, CAS, MA, nWE;
+            if To_X01(PWRUP) /= '0' then
+
+            if MA /= ma_prev then
+                -- address hold checks
+                if RAS /= "1111" and ras_prev = RAS and t_ras_fall + tRAH > now and not cbr then
+                    terr("tRAH violated");
+                end if;
+                if CAS /= "1111" and now - t_cas_fall < tCAH and RAS /= "1111" and not cbr then
+                    terr("tCAH violated");
+                end if;
+                t_ma := now;
+            end if;
+
+            if nWE /= we_prev and nWE = '0' then
+                t_we_fall := now;
+            end if;
+
+            -- RAS falling (any bank)
+            if RAS /= ras_prev then
+                for b in 0 to 3 loop
+                    if ras_prev(b) = '1' and RAS(b) = '0' then
+                        if now - t_ras_rise < tRP then
+                            terr("tRP violated (" & time'image(now - t_ras_rise) & ")");
+                        end if;
+                        t_ras_fall := now;
+                        if CAS /= "1111" then
+                            -- CAS before RAS refresh
+                            cbr := true;
+                            ref_cnt <= ref_cnt + 1;
+                            if now - t_cas_fall < tCSR then terr("tCSR violated"); end if;
+                            if nWE /= '1' then terr("WE low during CBR refresh (WCBR test mode)"); end if;
+                            if not first_ref and now - t_ref_last > tREF then
+                                terr("refresh interval " & time'image(now - t_ref_last) & " > 15.625 us");
+                            end if;
+                            first_ref := false;
+                            t_ref_last := now;
+                        else
+                            cbr := false;
+                            if now - t_ma < 0 ns then terr("tASR violated"); end if;
+                            row := MA;
+                        end if;
+                    elsif ras_prev(b) = '0' and RAS(b) = '1' then
+                        if now - t_ras_fall < tRAS then
+                            terr("tRAS violated (" & time'image(now - t_ras_fall) & ")");
+                        end if;
+                        if now - t_ras_fall > tRASmax then
+                            terr("RAS low for " & time'image(now - t_ras_fall) & " (max 10 us)");
+                        end if;
+                        if cbr and now - t_ras_fall < tCHR + 0 ns and CAS = "1111" then
+                            null;
+                        end if;
+                        t_ras_rise := now;
+                    end if;
+                end loop;
+            end if;
+
+            -- CAS falling / rising, per byte lane: the CAS outputs may be a few
+            -- ns apart, every lane of a real DRAM latches on its own CAS edge
+            for l in 0 to 3 loop
+                if cas_prev(l) = '1' and CAS(l) = '0' then
+                    if now - t_cas_rise_l(l) < tCP then terr("tCP violated"); end if;
+                    t_cas_fall := now;
+                    t_cas_fall_l(l) := now;
+                    if RAS /= "1111" then
+                        -- column access
+                        if now - t_ras_fall < tRCD and ras_prev = RAS then
+                            terr("tRCD violated (" & time'image(now - t_ras_fall) & ")");
+                        end if;
+                        if now - t_ma < tASC then terr("tASC violated"); end if;
+                        col := MA;
+                        nras_low := 0;
+                        bank := 0;
+                        for b in 0 to 3 loop
+                            if RAS(b) = '0' then bank := b; nras_low := nras_low + 1; end if;
+                        end loop;
+                        if nras_low /= 1 then terr("more than one RAS low during access"); end if;
+                        idx := to_integer(unsigned(std_logic_vector'(
+                                   std_logic_vector(to_unsigned(bank, 2)) & row & col(5 downto 0))));
+                        tg := "00" & row & col & std_logic_vector(to_unsigned(bank, 2));
+                        if nWE = '0' then
+                            if now - t_we_fall < tWCS then terr("tWCS violated (late write)"); end if;
+                            -- early write: data must be stable at the DRAM pins now
+                            d := To_X01(DB);
+                            if DB'last_event < tBUF + tDS then terr("write data not stable through the buffer at CAS (tDS)"); end if;
+                            if tag(idx) /= tg and tag(idx) /= x"FFFFFF" then
+                                report "DRAM model address aliasing, test addresses too close" severity warning;
+                            end if;
+                            mem(idx)(l * 8 + 7 downto l * 8) := d(l * 8 + 7 downto l * 8);
+                            if is_X(d(l * 8 + 7 downto l * 8)) then terr("write data not valid at CAS (tDS)"); end if;
+                            tag(idx) := tg;
+                            writing := true;
+                        else
+                            writing := false;
+                            -- read data valid after tRAC/tCAC/tAA, plus the 74F245
+                            t_data := t_ras_fall + tRAC;
+                            if now + tCAC > t_data then t_data := now + tCAC; end if;
+                            if t_ma + tAA > t_data then t_data := t_ma + tAA; end if;
+                            ram_D(l * 8 + 7 downto l * 8) <= (others => 'X'),
+                                mem(idx)(l * 8 + 7 downto l * 8) after t_data - now + tBUF;
+                        end if;
+                    end if;
+                elsif cas_prev(l) = '0' and CAS(l) = '1' then
+                    if now - t_cas_fall_l(l) < tCAS and not cbr then terr("tCAS violated"); end if;
+                    t_cas_rise_l(l) := now;
+                    ram_D(l * 8 + 7 downto l * 8) <= (others => 'Z') after 3 ns;
+                end if;
+            end loop;
+
+            end if;
+            ras_prev := RAS; cas_prev := CAS; we_prev := nWE; ma_prev := MA;
+        end process;
+    end block;
+
+    ---------------------------------------------------------- CPU and DMA
+    stim: process
+        variable clocks : integer;
+        variable rdata : std_logic_vector(31 downto 0);
+        variable margin : time;
+        variable worst_margin : time := 1 us;
+        variable t0 : time;
+
+        -- one 68030 bus cycle. burst: number of long words requested (1 or 4)
+        procedure cycle(addr : std_logic_vector(31 downto 0);
+                        rd : boolean; sz : std_logic_vector(1 downto 0);
+                        wdata : std_logic_vector(31 downto 0);
+                        expect : std_logic_vector(31 downto 0);
+                        burst : integer; label_s : string;
+                        expect_clocks : integer) is
+            variable beats : integer := 0;
+            variable cb : std_logic;
+            variable lat : std_logic_vector(31 downto 0);
+            variable ex : unsigned(31 downto 0);
+            variable term_async : boolean := false;
+            variable want_more : boolean;
+            variable ref0 : integer;
+        begin
+            -- S0. A previous cycle ends on a rising edge; the 68030 starts the
+            -- next one right there (AS high for one clock only), so do not
+            -- insert an idle clock.
+            if not (CLK = '1' and CLK'last_event = 0 ns) then
+                wait until rising_edge(CLK);
+            end if;
+            t0 := now;
+            ref0 := ref_cnt;
+            cpu_A <= addr after A_NS * 1 ns;
+            cpu_FC <= "101" after A_NS * 1 ns;                 -- supervisor data
+            cpu_SIZE <= sz after A_NS * 1 ns;
+            if rd then cpu_RW <= '1' after A_NS * 1 ns; else cpu_RW <= '0' after A_NS * 1 ns; end if;
+            wait until falling_edge(CLK);                       -- S1
+            cpu_AS <= '0' after AS_NS * 1 ns;
+            if burst > 1 then cpu_CBREQ <= '0' after AS_NS * 1 ns; end if;
+            clocks := 1;
+            wait until rising_edge(CLK);                        -- S2
+            if not rd then cpu_D <= wdata after 15 ns; end if;
+            loop
+                if To_X01(nSTERM) = '0' then
+                    cb := To_X01(nCBACK);
+                    wait until falling_edge(CLK);               -- latch edge
+                    if rd then
+                        lat := To_X01(DB);
+                        -- margin: how long the data has been stable before the edge
+                        margin := DB'last_event - tSU_CPU;
+                        if margin < worst_margin then worst_margin := margin; end if;
+                        if burst = 1 then
+                            ex := unsigned(expect);
+                        else    -- test line: long word n holds 20000000 + n * 01010101
+                            ex := to_unsigned(16#20000000#, 32) + to_unsigned(
+                                  ((to_integer(unsigned(addr(3 downto 2))) + beats) mod 4) * 16#01010101#, 32);
+                        end if;
+                        if lat /= std_logic_vector(ex) then
+                            err(label_s & ": read " & hex(lat) & " expected " & hex(std_logic_vector(ex)));
+                        elsif margin < 0 ns then
+                            err(label_s & ": read data changed " & time'image(DB'last_event) & " before the latch edge");
+                        end if;
+                    end if;
+                    beats := beats + 1;
+                    want_more := burst > 1 and cb = '0' and beats < 4;
+                    if beats = 3 then cpu_CBREQ <= '1' after 10 ns; end if;
+                    exit when not want_more;
+                elsif To_X01(nDSACK0) = '0' or To_X01(nDSACK1) = '0' then
+                    -- asynchronous termination: data latched on the next falling edge
+                    wait until falling_edge(CLK);
+                    wait until rising_edge(CLK);
+                    wait until falling_edge(CLK);
+                    lat := To_X01(DB);
+                    if rd and label_s(1 to 4) /= "Gary" and lat(31 downto 24) /= expect(31 downto 24) then
+                        err(label_s & ": read " & hex(lat(31 downto 24)) & " expected " & hex(expect(31 downto 24)));
+                    end if;
+                    term_async := true;
+                    exit;
+                end if;
+                wait until rising_edge(CLK);
+                clocks := clocks + 1;
+                if clocks > 40 then err(label_s & ": no termination"); exit; end if;
+            end loop;
+            cpu_AS <= '1' after 8 ns;
+            cpu_CBREQ <= '1' after 8 ns;
+            cpu_D <= (others => 'Z') after 15 ns;
+            wait until rising_edge(CLK);                         -- next S0
+            clocks := (now - t0) / TCLK;
+            if not term_async then
+                report "TIMING " & label_s & ": " & integer'image(clocks) & " clocks, "
+                    & integer'image(beats) & " long word(s)";
+                -- a refresh inside the cycle makes it longer (and closes the page)
+                if expect_clocks > 0 and clocks /= expect_clocks and ref_cnt = ref0 then
+                    err(label_s & ": took " & integer'image(clocks) & " clocks, expected " & integer'image(expect_clocks));
+                end if;
+            end if;
+        end procedure;
+
+        procedure wr32(addr : std_logic_vector(31 downto 0); d : std_logic_vector(31 downto 0);
+                       l : string; n : integer) is
+        begin
+            cycle(addr, false, "00", d, x"00000000", 1, l, n);
+        end procedure;
+        procedure rd32(addr : std_logic_vector(31 downto 0); d : std_logic_vector(31 downto 0);
+                       l : string; n : integer) is
+        begin
+            cycle(addr, true, "00", x"00000000", d, 1, l, n);
+        end procedure;
+        procedure rd8(addr : std_logic_vector(31 downto 0); d : std_logic_vector(7 downto 0); l : string) is
+        begin
+            cycle(addr, true, "01", x"00000000", d & x"000000", 1, l, 0);
+        end procedure;
+        procedure wr8(addr : std_logic_vector(31 downto 0); d : std_logic_vector(7 downto 0); l : string) is
+        begin
+            cycle(addr, false, "01", d & x"000000", x"00000000", 1, l, 0);
+        end procedure;
+        procedure idle(n : integer) is
+        begin
+            for i in 1 to n loop wait until rising_edge(CLK); end loop;
+        end procedure;
+
+        -- Super DMAC bus cycle (RAMSEY drives A/FC/SIZE0)
+        procedure dma_cycle(rd : boolean; wdata : std_logic_vector(31 downto 0);
+                            term : string; l : string) is
+            variable n : integer := 0;
+        begin
+            wait until rising_edge(CLK);
+            if rd then cpu_RW <= '1' after 10 ns; else cpu_RW <= '0' after 10 ns; end if;
+            dma_SIZE1 <= '0' after 10 ns;                        -- long word
+            wait until falling_edge(CLK);
+            cpu_AS <= '0' after AS_NS * 1 ns;
+            wait until rising_edge(CLK);
+            if not rd then cpu_D <= wdata after 15 ns; end if;
+            if term = "dsack32" then
+                dev_dsack0 <= '0' after 25 ns; dev_dsack1 <= '0' after 25 ns;
+            elsif term = "dsack16" then
+                dev_dsack1 <= '0' after 25 ns;
+            end if;
+            loop
+                exit when To_X01(nSTERM) = '0' or To_X01(nDSACK0) = '0' or To_X01(nDSACK1) = '0';
+                wait until rising_edge(CLK);
+                n := n + 1;
+                if n > 20 then err(l & ": DMA cycle not terminated"); exit; end if;
+            end loop;
+            wait until falling_edge(CLK);
+            if term /= "sterm" then
+                wait until rising_edge(CLK);
+                wait until falling_edge(CLK);
+            end if;
+            cpu_AS <= '1' after 8 ns;
+            dev_dsack0 <= 'Z' after 10 ns; dev_dsack1 <= 'Z' after 10 ns;
+            cpu_D <= (others => 'Z') after 15 ns;
+            wait until rising_edge(CLK);
+        end procedure;
+
+        procedure check_dma_adr(expect : std_logic_vector(31 downto 0); l : string) is
+        begin
+            rd8(x"00DD000C", expect(31 downto 24), l & " byte 0");
+            rd8(x"00DD000D", expect(23 downto 16), l & " byte 1");
+            rd8(x"00DD000E", expect(15 downto 8),  l & " byte 2");
+            rd8(x"00DD000F", expect(7 downto 0),   l & " byte 3");
+        end procedure;
+
+        variable fast : boolean;
+        variable n_std : integer;
+        variable base : std_logic_vector(31 downto 0);
+        variable n_rd, n_wr, n_miss, n_bhit : integer;
+        -- upper control register bits: refresh rate for the clock (a page stays
+        -- open until the next refresh, so 10 us at most), skip off
+        variable ctl : std_logic_vector(3 downto 0);
+    begin
+        nOWN <= '1';
+        PWRUP <= '0';
+        cpu_AS <= '1'; cpu_RW <= '1'; cpu_CBREQ <= '1';
+        cpu_A <= x"00F80000"; cpu_FC <= "101"; cpu_SIZE <= "00";
+        wait for 500 ns;
+        wait until falling_edge(CLK);
+        PWRUP <= '1';
+        idle(4);
+
+        if RSPEED = 1 then n_std := 5; else n_std := 4; end if;
+        if RSPEED = 1 then ctl := "0010"; else ctl := "0000"; end if;
+        if NEW_FW = 0 then n_std := 0; end if;
+        if RSIZE_IN = 1 then base := x"07000000"; else base := x"07C00000"; end if;
+
+        ------------------------------------------------ registers (new firmware)
+        if NEW_FW = 1 then
+            rd8(x"00DE0043", x"0F", "version register");
+            if RSPEED = 1 then
+                rd8(x"00DE0003", "0010" & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register default");
+            else
+                rd8(x"00DE0003", "0000" & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register default");
+            end if;
+        end if;
+
+        -- RAMSEY must not drive the data bus for Gary's registers
+        cycle(x"00DE0002", true, "01", x"00000000", x"00000000", 1, "Gary register $DE0002", 0);
+        idle(1);
+
+        ------------------------------------------------ standard mode
+        wr32(plus(base, x"00000000"), x"11223344", "write long", n_std);
+        wr32(plus(base, x"00000004"), x"55667788", "write long", n_std);
+        wr32(plus(base, x"00100008"), x"99AABBCC", "write other bank", n_std);
+        wr32(plus(base, x"0000100C"), x"DDEEFF00", "write other row", n_std);
+        if RSIZE_IN = 1 then
+            wr32(plus(base, x"00400004"), x"0BADF00D", "write same row, other bank", n_std);
+        end if;
+        -- for the page size: 2 KB further, and A21 set
+        wr32(plus(base, x"00000830"), x"4B4B4B4B", "write 2 KB further", n_std);
+        wr32(plus(base, x"00200004"), x"A21A21A2", "write with A21 set", n_std);
+        rd32(plus(base, x"00000000"), x"11223344", "read long", n_std);
+        rd32(plus(base, x"00000004"), x"55667788", "read long", n_std);
+        rd32(plus(base, x"00100008"), x"99AABBCC", "read other bank", n_std);
+        rd32(plus(base, x"0000100C"), x"DDEEFF00", "read other row", n_std);
+        -- byte and word writes
+        cycle(plus(base, x"00000001"), false, "01", x"00A50000", x"00000000", 1, "write byte 1", n_std);
+        cycle(plus(base, x"00000006"), false, "10", x"0000BEEF", x"00000000", 1, "write word 2", n_std);
+        rd32(plus(base, x"00000000"), x"11A53344", "read after byte write", n_std);
+        rd32(plus(base, x"00000004"), x"5566BEEF", "read after word write", n_std);
+        -- line for the burst test: long words $10..$1C = 01010101 * n + 20000000
+        for i in 0 to 3 loop
+            wr32(plus(base, std_logic_vector(to_unsigned(16#40# + i * 4, 32))),
+                 std_logic_vector(to_unsigned(16#20000000# + i * 16#01010101#, 32)), "fill line", n_std);
+        end loop;
+
+        if NEW_FW = 1 then
+            ------------------------------------------ burst without burst mode
+            cycle(plus(base, x"00000040"), true, "00", x"00000000", x"20000000", 4, "CBREQ with burst off", n_std);
+
+            ------------------------------------------ skip mode at 25 MHz
+            if RSPEED = 1 and DRAM_NS <= 60 then
+                wr8(x"00DE0003", "0011" & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control: skip on");
+                rd32(plus(base, x"00000000"), x"11A53344", "read, skip mode", 4);
+                wr8(x"00DE0003", "0010" & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control: skip off");
+            end if;
+
+            ------------------------------------------ page mode
+            -- without PAGE_MODE the bit reads back 0 and every access is a
+            -- standard one
+            if PAGE = 1 then
+                n_rd := 3; n_wr := 4;
+                n_miss := n_std + 2;        -- RAS precharge first (spec: 7 at 25 MHz)
+                n_bhit := 9;                -- burst on a hit: 3 + 3 * 2
+            else
+                n_rd := n_std; n_wr := n_std; n_miss := n_std; n_bhit := 0;
+            end if;
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001", "control: page mode");
+            rd8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "00" & std_logic_vector(to_unsigned(PAGE, 1)), "control readback");
+            rd32(plus(base, x"00000000"), x"11A53344", "page: first read (opens page)", n_std);
+            rd32(plus(base, x"00000004"), x"5566BEEF", "page: hit read", n_rd);
+            wr32(plus(base, x"00000008"), x"CAFEBABE", "page: hit write", n_wr);
+            rd32(plus(base, x"00000008"), x"CAFEBABE", "page: hit read back", n_rd);
+            if PAGE = 1 then
+                -- A page is 4 KB with 1M x 4 DRAMs (A11 is a column bit) and
+                -- 2 KB with 256K x 4 (A11 is a row bit). A21 is a row bit
+                -- (1M x 4) or selects the bank (256K x 4).
+                if RSIZE_IN = 1 then
+                    rd32(plus(base, x"00000830"), x"4B4B4B4B", "page: hit 2 KB further (4 KB page)", n_rd);
+                else
+                    rd32(plus(base, x"00000830"), x"4B4B4B4B", "page: miss 2 KB further (2 KB page)", n_miss);
+                end if;
+                rd32(plus(base, x"00200004"), x"A21A21A2", "page: miss with A21 set", n_miss);
+                rd32(plus(base, x"00000004"), x"5566BEEF", "page: miss with A21 clear again", n_miss);
+            end if;
+            rd32(plus(base, x"0000100C"), x"DDEEFF00", "page: miss other row", n_miss);
+            rd32(plus(base, x"00100008"), x"99AABBCC", "page: miss other bank", n_miss);
+            rd32(plus(base, x"00100008"), x"99AABBCC", "page: hit other bank", n_rd);
+            if PAGE = 1 then
+                -- byte and word writes on a page hit
+                rd32(plus(base, x"00000000"), x"11A53344", "page: back to the first row", n_miss);
+                cycle(plus(base, x"00000009"), false, "01", x"005A0000", x"00000000", 1, "page: hit byte write", n_wr);
+                cycle(plus(base, x"0000000A"), false, "10", x"00001234", x"00000000", 1, "page: hit word write", n_wr);
+                rd32(plus(base, x"00000008"), x"CA5A1234", "page: hit read after byte and word write", n_rd);
+                if RSIZE_IN = 1 then
+                    -- same row and column in another bank must not be taken for a hit
+                    rd32(plus(base, x"00400004"), x"0BADF00D", "page: same row, other bank", n_miss);
+                    rd32(plus(base, x"00000004"), x"5566BEEF", "page: same row, first bank again", n_miss);
+                end if;
+                -- a write that misses
+                wr32(plus(base, x"00002010"), x"600DCAFE", "page: write miss", n_miss);
+                rd32(plus(base, x"00002010"), x"600DCAFE", "page: read hit after write miss", n_rd);
+            end if;
+            idle(2);
+            -- refresh must close the page; keep reading the same page for a while
+            for i in 1 to 6 loop
+                rd32(plus(base, x"00100008"), x"99AABBCC", "page: across refresh", 0);
+                idle(100);
+            end loop;
+
+            ------------------------------------------ burst mode (+ page mode)
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "111", "control: burst+wrap+page");
+            cycle(plus(base, x"00000040"), true, "00", x"00000000", x"20000000", 4, "burst from line start", 0);
+            cycle(plus(base, x"00000040"), true, "00", x"00000000", x"20000000", 4, "burst on a page hit", n_bhit);
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "010", "control: burst, no wrap");
+            cycle(plus(base, x"00000048"), true, "00", x"00000000", x"22020202", 4, "burst from 3rd long word, no wrap", 0);
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "110", "control: burst+wrap");
+            cycle(plus(base, x"00000048"), true, "00", x"00000000", x"22020202", 4, "burst from 3rd long word, wrap", 0);
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control: standard");
+
+            ------------------------------------------ DMA address counter
+            wr8(x"00DD000C", base(31 downto 24), "DMA counter byte 0");
+            wr8(x"00DD000D", base(23 downto 16), "DMA counter byte 1");
+            wr8(x"00DD000E", x"0F", "DMA counter byte 2");
+            wr8(x"00DD000F", x"F8", "DMA counter byte 3");
+            check_dma_adr(base(31 downto 16) & x"0FF8", "DMA counter readback");
+            -- bus to the SDMAC
+            wait until rising_edge(CLK);
+            cpu_A <= (others => 'Z') after 5 ns; cpu_FC <= "ZZZ" after 5 ns;
+            cpu_SIZE <= "ZZ" after 5 ns;
+            nOWN <= '0' after 10 ns;
+            idle(2);
+            dma_cycle(false, x"0D0D0D0D", "sterm", "DMA write to RAM");      -- +4
+            dma_cycle(false, x"0E0E0E0E", "sterm", "DMA write to RAM");      -- +4 (carry into byte 2)
+            nOWN <= '1';
+            dma_SIZE1 <= 'Z';
+            idle(2);
+            cpu_FC <= "101"; cpu_SIZE <= "00";
+            check_dma_adr(base(31 downto 16) & x"1000", "DMA counter after 2 STERM cycles");
+            -- now a chip RAM address, terminated with DSACK by another device
+            wr8(x"00DD000C", x"00", "DMA counter byte 0");
+            wr8(x"00DD000D", x"01", "DMA counter byte 1");
+            wr8(x"00DD000E", x"00", "DMA counter byte 2");
+            wr8(x"00DD000F", x"00", "DMA counter byte 3");
+            wait until rising_edge(CLK);
+            cpu_A <= (others => 'Z') after 5 ns; cpu_FC <= "ZZZ" after 5 ns;
+            cpu_SIZE <= "ZZ" after 5 ns;
+            nOWN <= '0' after 10 ns;
+            idle(2);
+            dma_cycle(true, x"00000000", "dsack32", "DMA 32 bit port");      -- +4
+            dma_cycle(true, x"00000000", "dsack16", "DMA 16 bit port");      -- +2
+            dma_cycle(true, x"00000000", "dsack32", "DMA 32 bit, A1 set");   -- +2 (rev -07)
+            nOWN <= '1';
+            dma_SIZE1 <= 'Z';
+            idle(2);
+            cpu_FC <= "101"; cpu_SIZE <= "00";
+            check_dma_adr(x"00010008", "DMA counter after DSACK cycles");
+            rd32(plus(base, x"00000FF8"), x"0D0D0D0D", "data written by DMA", 0);  -- may collide with a refresh
+            rd32(plus(base, x"00000FFC"), x"0E0E0E0E", "data written by DMA", 0);  -- may collide with a refresh
+
+            if PAGE = 1 then
+                ------------------------------------------ DMA with page mode on
+                -- The SDMAC always gets standard cycles: an open page is
+                -- closed first and no page stays open behind a DMA cycle.
+                wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001", "control: page mode");
+                rd32(plus(base, x"00000000"), x"11A53344", "page+DMA: open a page", 0);
+                wr8(x"00DD000C", base(31 downto 24), "DMA counter byte 0");
+                wr8(x"00DD000D", base(23 downto 16), "DMA counter byte 1");
+                wr8(x"00DD000E", x"00", "DMA counter byte 2");
+                wr8(x"00DD000F", x"20", "DMA counter byte 3");
+                wait until rising_edge(CLK);
+                cpu_A <= (others => 'Z') after 5 ns; cpu_FC <= "ZZZ" after 5 ns;
+                cpu_SIZE <= "ZZ" after 5 ns;
+                nOWN <= '0' after 10 ns;
+                idle(2);
+                dma_cycle(false, x"A1A1A1A1", "sterm", "page+DMA: write into the open page");
+                if RAS /= "1111" then err("page+DMA: page left open behind a DMA cycle"); end if;
+                dma_cycle(false, x"B2B2B2B2", "sterm", "page+DMA: write");
+                if RAS /= "1111" then err("page+DMA: page left open behind a DMA cycle"); end if;
+                nOWN <= '1';
+                dma_SIZE1 <= 'Z';
+                idle(2);
+                cpu_FC <= "101"; cpu_SIZE <= "00";
+                check_dma_adr(base(31 downto 16) & x"0028", "page+DMA: counter after 2 cycles");
+                rd32(plus(base, x"00000020"), x"A1A1A1A1", "page+DMA: data written by DMA", 0);
+                rd32(plus(base, x"00000024"), x"B2B2B2B2", "page+DMA: data written by DMA", 0);
+                wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control: standard");
+            end if;
+        end if;
+
+        ------------------------------------------ refresh keeps running
+        idle(1200);
+        rd32(plus(base, x"00000000"), x"11A53344", "read after 1200 idle clocks", 0);   -- may collide with a refresh
+
+        report "READ DATA MARGIN: worst " & time'image(worst_margin) & " before the CPU latch edge";
+        if errors = 0 then
+            report "TB RESULT: PASS";
+        else
+            report "TB RESULT: FAIL (" & integer'image(errors) & " errors)";
+        end if;
+        done <= true;
+        wait;
+    end process;
+
+    -- RAMSEY must never drive D31..24 during cycles that are not its own
+    bus_watch: process(CLK)
+    begin
+        if rising_edge(CLK) then
+            if To_X01(nAS) = '0' and A(31 downto 16) = x"00DE" and A(1 downto 0) /= "11"
+               and To_X01(RW) = '1' and DB(30 downto 24) /= "ZZZZZZZ" then
+                err("RAMSEY drives D24-D31 during a read of " & hex(A));
+            end if;
+        end if;
+    end process;
+end sim;

@@ -1,0 +1,7 @@
+(version 1)
+# IC1 is the PLCC84 plug footprint itself; its courtyard covers the whole board,
+# so the bottom-side capacitors inside it are intended.
+(rule "plug courtyard overlap"
+  (condition "A.Reference == 'IC1' || B.Reference == 'IC1'")
+  (constraint courtyard_clearance)
+  (severity ignore))
