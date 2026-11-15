@@ -165,9 +165,13 @@ cd Logic
 ./build.sh v2     # only one board
 ```
 
+`build.sh` runs the ISE projects `ReRamsey.xise` (v1) and `ReRamsey_v2.xise`
+(v2). All synthesis and fitter settings are in these project files, so opening
+a project in the ISE GUI and running "Implement Design" gives the same JED
+file. Change settings there, not in the script.
+
 If ISE is not installed, `build.sh` runs it in a docker image instead. Set
-`ISE_IMAGE` to choose the image (default: `ise-14-7:latest`). You can also
-open the ISE projects `ReRamsey.xise` (v1) and `ReRamsey_v2.xise` (v2).
+`ISE_IMAGE` to choose the image (default: `ise-14-7:latest`).
 
 The firmware nearly fills the CPLD. For the v1 board the pin file also says
 which function block each internal signal goes into, because the fitter does

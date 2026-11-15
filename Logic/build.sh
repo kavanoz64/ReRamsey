@@ -4,12 +4,16 @@
 #   ./build.sh            build all variants (v1 and v2)
 #   ./build.sh v2         build only v2
 #
-# Every variant uses the same RAMSEY.vhd; only the pin file differs:
-#   v1  RAMSEY_v1.ucf  original board (CLK and nAS on ordinary I/O pins)
-#   v2  RAMSEY_v2.ucf  v2 board (CLK on GCK2/P23, nAS on GCK3/P27)
+# Every variant has an ISE project. It names the sources and holds all
+# synthesis and fitter settings, so this script and the ISE GUI build the same
+# JED file:
+#   v1  ReRamsey.xise     RAMSEY.vhd, RAMSEY_v1.ucf  original board (CLK and nAS on ordinary I/O pins)
+#   v2  ReRamsey_v2.xise  RAMSEY.vhd, RAMSEY_v2.ucf  v2 board (CLK on GCK2/P23, nAS on GCK3/P27)
+# To change a setting, change it in the project, not here.
 #
 # Results end up in Logic/RAMSEY_<variant>.jed, with the fitter report in
-# Logic/build/<variant>/RAMSEY.rpt.
+# Logic/build/<variant>/RAMSEY.rpt. ISE works on a copy of the project in
+# Logic/build/<variant>, so the project files here stay as they are.
 #
 # RAMSEY_GENERICS passes VHDL generics to XST, e.g. a build without page mode:
 #   RAMSEY_GENERICS="PAGE_MODE=false" ./build.sh
@@ -20,8 +24,9 @@
 # timing constraint is no longer met, make a new floorplan:
 #   ./floorplan.sh <variant>
 #
-# ISE runs natively when xst is on the PATH; otherwise the script re-runs itself
-# inside the ISE docker image ($ISE_IMAGE, default ise-14-7:latest).
+# ISE runs natively when xtclsh is on the PATH. Otherwise the script re-runs
+# itself in the ISE container: with the xilinx launcher if that is on the PATH,
+# else with docker and the image $ISE_IMAGE (default ise-14-7:latest).
 
 set -euo pipefail
 
@@ -29,71 +34,42 @@ here=$(cd "$(dirname "$0")" && pwd)
 variants=("$@")
 [[ ${#variants[@]} -eq 0 ]] && variants=(v1 v2)
 
-if ! command -v xst >/dev/null 2>&1; then
+if ! command -v xtclsh >/dev/null 2>&1; then
+    cd "$here"
+    if command -v xilinx >/dev/null 2>&1; then
+        exec xilinx env RAMSEY_GENERICS="${RAMSEY_GENERICS:-}" ./build.sh "${variants[@]}"
+    fi
     image=${ISE_IMAGE:-ise-14-7:latest}
     exec docker run --rm --platform linux/amd64 -e ISE_ENABLE_GUI=0 \
         -e RAMSEY_GENERICS -v "$here:/build" -w /build "$image" ./build.sh "${variants[@]}"
 fi
 
-part=xc95144xl-10-TQ100
-
 for v in "${variants[@]}"; do
-    ucf="$here/RAMSEY_$v.ucf"
-    [[ -f $ucf ]] || { echo "no pin file $ucf" >&2; exit 1; }
+    proj=ReRamsey_$v.xise
+    [[ $v == v1 ]] && proj=ReRamsey.xise
+    [[ -f $here/$proj ]] || { echo "no ISE project $here/$proj" >&2; exit 1; }
     out="$here/build/$v"
     rm -rf "$out"
-    mkdir -p "$out/xst/tmp"
+    mkdir -p "$out"
     cd "$out"
 
-    echo "vhdl work \"$here/RAMSEY.vhd\"" > RAMSEY.prj
-    cat > RAMSEY.xst <<EOF
-set -tmpdir "xst/tmp"
-set -xsthdpdir "xst"
-run
--ifn RAMSEY.prj
--ifmt mixed
--ofn RAMSEY
--ofmt NGC
--p $part
--top RAMSEY
--opt_mode Area
--opt_level 1
--iuc NO
--keep_hierarchy Yes
--netlist_hierarchy As_Optimized
--rtlview No
--hierarchy_separator /
--bus_delimiter <>
--case Maintain
--verilog2001 YES
--fsm_extract YES -fsm_encoding Auto
--safe_implementation No
--mux_extract Yes
--resource_sharing YES
--iobuf YES
--pld_mp YES
--pld_xp YES
--pld_ce YES
--wysiwyg NO
--equivalent_register_removal YES
-EOF
-    if [[ -n ${RAMSEY_GENERICS:-} ]]; then echo "-generics {${RAMSEY_GENERICS}}" >> RAMSEY.xst; fi
-    echo "=== $v: synthesis"
-    xst -ifn RAMSEY.xst -ofn RAMSEY.syr > xst.log 2>&1 || { tail -40 xst.log; grep -E '^ERROR' RAMSEY.syr; exit 1; }
+    # a copy of the project (ISE rewrites it) next to links to its sources
+    cp "$here/$proj" .
+    for src in $(sed -n 's/.*<file xil_pn:name="\([^"]*\)".*/\1/p' "$proj"); do
+        [[ -f $here/$src ]] || { echo "$proj: no source file $src" >&2; exit 1; }
+        ln -s "../../$src" "$src"
+    done
+
+    echo "=== $v: implement $proj ${RAMSEY_GENERICS:+($RAMSEY_GENERICS)}"
+    if ! xtclsh "$here/run_ise_project.tcl" "$proj" -generics "${RAMSEY_GENERICS:-}" > ise.log 2>&1; then
+        grep -E '^ERROR' ise.log || tail -40 ise.log
+        exit 1
+    fi
     grep -E '^(WARNING|ERROR)' RAMSEY.syr | grep -v -E 'HDLCompilers:|Xst:2183|Xst:647' || true
-
-    echo "=== $v: translate"
-    ngdbuild -p $part -aul -uc "$ucf" -intstyle silent RAMSEY.ngc RAMSEY.ngd > ngdbuild.log 2>&1 || { cat ngdbuild.log; exit 1; }
-
-    echo "=== $v: fit"
-    cpldfit -intstyle silent -p $part -ofmt vhdl -optimize speed -htmlrpt -loc on \
-        -slew fast -init low -inputs 54 -pterms 25 -unused float -power std \
-        -terminate keeper RAMSEY.ngd > cpldfit.log 2>&1 || { tail -40 cpldfit.log; exit 1; }
 
     echo "=== $v: timing"
     taengine -intstyle silent -f RAMSEY -l RAMSEY.tim > taengine.log 2>&1 || true
 
-    hprep6 -s IEEE1149 -n RAMSEY -i RAMSEY > hprep6.log 2>&1 || { cat hprep6.log; exit 1; }
     cp RAMSEY.jed "$here/RAMSEY_$v.jed"
 
     echo "=== $v: resources"
