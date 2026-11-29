@@ -27,7 +27,8 @@ entity tb_ramsey is
         LOOP_NS   : integer := 8;      -- CLK_GEN_OUT -> CLK_GEN_IN delay (old firmware)
         AS_NS     : integer := 10;     -- clock low to AS asserted (68030: 3..18)
         ASN_NS    : integer := 8;      -- clock low to AS negated (68030-25: 0..18)
-        A_NS      : integer := 10;     -- clock high to address, FC, SIZE, R/W valid (68030-25: 0..20)
+        A_NS      : integer := 10;     -- clock high to address, FC, SIZE, R/W valid (68030-25: 0..20,
+                                       -- and 7 ns before AS: at 25 MHz A_NS <= AS_NS + 13)
         D_NS      : integer := 20;     -- clock high to write data valid (68030-25: max 20, 68030-20: max 25)
         NEW_FW    : integer := 1;      -- 0: old firmware (no register/page/burst tests)
         DRAM_NS   : integer := 80;     -- DRAM speed grade (80 or 60)
@@ -345,6 +346,8 @@ begin
         variable worst_margin : time := 1 us;
         variable t0 : time;
         variable quiet : boolean := false;   -- no TIMING line per cycle (long runs)
+        variable a_dly : time := A_NS * 1 ns;    -- clock high to address valid
+        variable as_dly : time := AS_NS * 1 ns;  -- clock low to AS asserted
         variable dma_clocks : integer;       -- length of the last DMA cycle, 0: with a refresh
 
         -- one 68030 bus cycle. burst: number of long words requested (1 or 4)
@@ -370,13 +373,13 @@ begin
             end if;
             t0 := now;
             ref0 := ref_cnt;
-            cpu_A <= addr after A_NS * 1 ns;
-            cpu_FC <= "101" after A_NS * 1 ns;                 -- supervisor data
-            cpu_SIZE <= sz after A_NS * 1 ns;
-            if rd then cpu_RW <= '1' after A_NS * 1 ns; else cpu_RW <= '0' after A_NS * 1 ns; end if;
+            cpu_A <= addr after a_dly;
+            cpu_FC <= "101" after a_dly;                        -- supervisor data
+            cpu_SIZE <= sz after a_dly;
+            if rd then cpu_RW <= '1' after a_dly; else cpu_RW <= '0' after a_dly; end if;
             wait until falling_edge(CLK);                       -- S1
-            cpu_AS <= '0' after AS_NS * 1 ns;
-            if burst > 1 then cpu_CBREQ <= '0' after AS_NS * 1 ns; end if;
+            cpu_AS <= '0' after as_dly;
+            if burst > 1 then cpu_CBREQ <= '0' after as_dly; end if;
             clocks := 1;
             wait until rising_edge(CLK);                        -- S2
             if not rd then cpu_D <= wdata after D_NS * 1 ns; end if;
@@ -545,6 +548,26 @@ begin
         -- RAMSEY must not drive the data bus for Gary's registers
         cycle(x"00DE0002", true, "01", x"00000000", x"00000000", 1, "Gary register $DE0002", 0);
         idle(1);
+        if NEW_FW = 1 then
+            -- The same right behind an access to each RAMSEY register, with
+            -- the shortest time the 68030 leaves between address and AS
+            -- (7 ns): the decode of the old address must not open the bus.
+            as_dly := 3 ns;
+            a_dly := TCLK / 2 - 4 ns;
+            rd8(x"00DE0043", x"0F", "version register");
+            cycle(x"00DE0002", true, "01", x"00000000", x"00000000", 1, "Gary register after version", 0);
+            rd8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register");
+            cycle(x"00DE0002", true, "01", x"00000000", x"00000000", 1, "Gary register after control read", 0);
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register");
+            cycle(x"00DE0002", true, "01", x"00000000", x"00000000", 1, "Gary register after control write", 0);
+            wr8(x"00DD000F", x"A4", "DMA counter byte 3");
+            cycle(x"00DE0002", true, "01", x"00000000", x"00000000", 1, "Gary register after DMA counter write", 0);
+            rd8(x"00DD000F", x"A4", "DMA counter byte 3");
+            cycle(x"00DE0002", true, "01", x"00000000", x"00000000", 1, "Gary register after DMA counter read", 0);
+            as_dly := AS_NS * 1 ns;
+            a_dly := A_NS * 1 ns;
+            idle(1);
+        end if;
 
         ------------------------------------------------ standard mode
         wr32(plus(base, x"00000000"), x"11223344", "write long", n_std);
@@ -805,14 +828,17 @@ begin
         wait;
     end process;
 
-    -- RAMSEY must never drive D31..24 during cycles that are not its own
-    bus_watch: process(CLK)
+    -- RAMSEY must never drive D31..24 during cycles that are not its own.
+    -- Watched all the time, not only on clock edges: a few ns count as well.
+    bus_watch: process(DB, nAS, A, RW)
+        variable seen : boolean := false;    -- one message per cycle
     begin
-        if rising_edge(CLK) then
-            if To_X01(nAS) = '0' and A(31 downto 16) = x"00DE" and A(1 downto 0) /= "11"
-               and To_X01(RW) = '1' and DB(30 downto 24) /= "ZZZZZZZ" then
-                err("RAMSEY drives D24-D31 during a read of " & hex(A));
-            end if;
+        if To_X01(nAS) /= '0' then
+            seen := false;
+        elsif not seen and A(31 downto 16) = x"00DE" and A(1 downto 0) /= "11"
+              and To_X01(RW) = '1' and DB(30 downto 24) /= "ZZZZZZZ" then
+            seen := true;
+            err("RAMSEY drives D24-D31 during a read of " & hex(A) & " at " & time'image(now));
         end if;
     end process;
 end sim;

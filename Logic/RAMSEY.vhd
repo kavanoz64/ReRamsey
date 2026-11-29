@@ -108,8 +108,8 @@ architecture Behavioral of RAMSEY is
     -- decode
     signal fc_ok, ramsel, qas : std_logic;
     signal reg_page, ver_hit, cfg_hit, dma_hit, rd_en : std_logic;
-    signal cfg_q : std_logic;    -- control register access seen at the last falling edge
-    signal cfg_sel, dma_sel : std_logic;  -- register access with AS low
+    signal reg_q : std_logic;    -- register access seen at a falling edge of this cycle
+    signal reg_sel, dma_sel : std_logic;  -- access to any register / DMA counter, with AS low
     signal as_set : std_logic;            -- DMA cycle with AS low
 
     -- DRAM side
@@ -148,7 +148,7 @@ architecture Behavioral of RAMSEY is
     attribute KEEP : string;
     attribute KEEP of qas, miss_lo, miss_hi, stay, cb_ok, lanes, ras_sel, rcnt_end,
                       n_idle, n_hit, n_miss, n_cl, whit,
-                      reg_page, dma_hit, dma_hi, cfg_sel, dma_sel, as_set : signal is "TRUE";
+                      reg_page, dma_hit, dma_hi, reg_sel, dma_sel, as_set : signal is "TRUE";
 
 begin
     ------------------------------------------------------------------ decode
@@ -171,13 +171,18 @@ begin
     dma_hit <= '1' when A(31 downto 16) = x"00DD" and A(6 downto 2) = "00011"
                     and fc_ok = '1' and nOWN = '1' else '0';
 
-    cfg_sel <= cfg_hit and not nAS;
+    reg_sel <= (dma_hit or (reg_page and not A(7))) and not nAS;
     dma_sel <= dma_hit and not nAS;
     as_set  <= not nOWN and not nAS;
 
     ------------------------------------------------------- register read path
-    rd_en <= '1' when nAS = '0' and RW = '1'
-                  and (ver_hit = '1' or cfg_hit = '1' or dma_hit = '1') else '0';
+    -- The data bus is only driven once a falling edge has seen the register
+    -- address together with AS (reg_q). The 68030 may assert AS as little as
+    -- 7 ns after the address: with the address decode alone, the decode of
+    -- the previous cycle would still drive the bus for a few ns at the start
+    -- of the next one. Data is out half a clock before the first edge that
+    -- can latch it: a DSACK is recognised on f1 at the earliest, f2 latches.
+    rd_en <= reg_q and not nAS and RW;
     -- AND-OR form. The control and version registers are only decoded with
     -- A1:A0 = 11, so only the last DMA byte has to be qualified.
     dout_proc: process(ver_hit, cfg_hit, dma_hit, cfg, dma_adr, A)
@@ -211,10 +216,10 @@ begin
                 -- refresh rate 00 at 16 MHz, 01 at 25 MHz; RAM size from RSIZE
                 cfg <= "00" & SPEED & '0' & RSIZE & "000";
             -- The 68030 drives write data only after the S2 rising edge, so
-            -- load on S4 and later: cfg_q is set on the falling edge after AS
+            -- load on S4 and later: reg_q is set on the falling edge after AS
             -- was asserted. A reload while AS is going away writes the same
             -- (still valid) data again.
-            elsif cfg_q = '1' and nAS = '0' and RW = '0' and cfg_hit = '1' then
+            elsif reg_q = '1' and nAS = '0' and RW = '0' and cfg_hit = '1' then
                 cfg <= '0' & D(6 downto 0);     -- bit 7 (TEST) is not implemented
                 if not PAGE_MODE then
                     cfg(0) <= '0';
@@ -224,33 +229,36 @@ begin
     end process;
 
     ---------------------------------------- DMA counter and DSACK0 (falling)
-    -- DSACK0 for the DMA counter registers. Cleared asynchronously as soon as
-    -- AS goes high: on back-to-back register cycles the next AS can arrive
-    -- (3 ns after the falling edge) before a clocked clear would, which gave a
-    -- runt DSACK0 pulse and a byte write enable with invalid data.
+    -- DSACK0 for the DMA counter registers (ctrdsk), and the same for all
+    -- registers (reg_q): bus drive on a read, load of the control register.
+    -- Cleared asynchronously as soon as AS goes high: on back-to-back
+    -- register cycles the next AS can arrive (3 ns after the falling edge)
+    -- before a clocked clear would, which gave a runt DSACK0 pulse, a byte
+    -- write enable with invalid data and a driven data bus.
+    --
+    -- reg_sel/dma_sel are kept in their own macrocells, so AS reaches these
+    -- flip-flops through two logic levels, like it reaches the state machine
+    -- through qas. With one level, an AS asserted 3 ns after the falling
+    -- edge violates the hold time on the v1 board, where CPUCLK is a product
+    -- term clock that arrives ~9 ns late.
     dsk_proc: process(CLK, nAS)
     begin
         if nAS = '1' then
             ctrdsk <= '0';
+            reg_q <= '0';
         elsif falling_edge(CLK) then
             ctrdsk <= dma_sel;
+            reg_q <= reg_sel;
         end if;
     end process;
 
     dma_proc: process(CLK)
     begin
         if falling_edge(CLK) then
-            -- cfg_sel/dma_sel are kept in their own macrocells, so AS reaches
-            -- these flip-flops through two logic levels, like it reaches the
-            -- state machine through qas. With one level, an AS asserted 3 ns
-            -- after the falling edge violates the hold time on the v1 board,
-            -- where CPUCLK is a product term clock that arrives ~9 ns late.
-            cfg_q  <= cfg_sel;
-
             -- AS of a DMA cycle seen low at the previous edge: still set at
             -- the edge where AS is first seen high, so the counter steps
             -- there even if OWN is released right after AS. as_set has its
-            -- own macrocell (two logic levels from AS, see cfg_sel).
+            -- own macrocell (two logic levels from AS, see reg_sel).
             as_d <= as_set;
 
             if dma_wr(3) = '1' then dma_adr(31 downto 24) <= D; end if;
