@@ -15,8 +15,8 @@ ReRamsey follows the Commodore RAMSEY specification (390541-07, in `Docs/`):
 
 - standard mode: 5 clocks per access at 25 MHz, 4 clocks at 16 MHz;
 - skip mode: 4 clocks per access at 25 MHz (needs 60 ns DRAMs);
-- page mode: 3 clocks for a read and 4 for a write to the DRAM row that is
-  already open;
+- page mode: 3 clocks for a read or a write to the DRAM row that is already
+  open;
 - 68030 burst mode, with or without wrap;
 - CAS-before-RAS refresh, rate set in the control register;
 - control register at `$00DE0003`;
@@ -48,8 +48,7 @@ Commodore chip.
 
 | Access | Clocks |
 |--------|--------|
-| read, page hit | 3 |
-| write, page hit | 4 |
+| read or write, page hit | 3 |
 | burst read, page hit | 3, then 2 for each further long word |
 | page miss | 7 at 25 MHz (6 with skip mode), 6 at 16 MHz |
 
@@ -60,13 +59,15 @@ to be closed first. Page mode therefore only pays off when most accesses hit.
   the refresh rate the register has after reset (154 clocks at 16 MHz, 238 at
   25 MHz) while page mode is on.
 - The specification asks for static column DRAMs. ReRamsey strobes CAS for
-  every access, which fast page mode DRAMs accept as well.
+  every access, which fast page mode DRAMs accept as well. On a write to the
+  open page, CAS falls in the middle of the access, on the rising clock edge:
+  that is when the write data of the 68030 is valid.
 - The Super DMAC never uses an open page. An open page is closed before the
   first DMA cycle, and no page stays open behind one, so DMA cycles have the
   same timing as with page mode off.
 
-Two timings differ from the Commodore chip: a write on a page hit takes 4
-clocks instead of 3, and a page miss at 16 MHz takes 6 clocks instead of 5.
+One timing differs from the Commodore chip: a page miss at 16 MHz takes 6
+clocks instead of 5.
 
 A build without page mode is possible (`PAGE_MODE=false`, see `build.sh`).
 Bit 0 then always reads back 0.

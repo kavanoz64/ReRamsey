@@ -6,9 +6,9 @@
 --     25 MHz with the Skip bit set (needs 60 ns DRAMs)
 --   * page mode: RAS stays low after an access. An access to the same row
 --     of the same bank (page hit: the same 4 KB with 1M x 4 DRAMs, 2 KB
---     with 256K x 4) takes 3 clocks for a read and 4 for a
---     write; a page miss takes 7 clocks at 25 MHz and 6 at 16 MHz. A refresh
---     closes the page, so the refresh rate limits how long RAS stays low.
+--     with 256K x 4) takes 3 clocks, read or write; a page miss takes 7
+--     clocks at 25 MHz and 6 at 16 MHz. A refresh closes the page, so the
+--     refresh rate limits how long RAS stays low.
 --     PAGE_MODE => false builds without it; bit 0 of the control register
 --     then reads back 0.
 --   * 68030 burst mode (CBREQ/CBACK, 2 clocks per extra long word) with Wrap
@@ -18,8 +18,10 @@
 --
 -- Clocking: everything runs on CPUCLK. The DRAM state machine and all DRAM
 -- outputs change on the falling edge, the row/column select and the control
--- register on the rising edge. The 68030 asserts AS 3..18 ns after a falling
--- edge, so the falling edge one clock later always samples it cleanly.
+-- register on the rising edge. The one exception is CAS of a write on a page
+-- hit, which falls on the rising edge (see cas_ar). The 68030 asserts AS
+-- 3..18 ns after a falling edge, so the falling edge one clock later always
+-- samples it cleanly.
 -- CLK90 and the CLK_GEN loop of the first firmware are no longer needed;
 -- CLK_GEN_OUT is left undriven.
 --
@@ -29,13 +31,14 @@
 --   CPU latches data on the falling edge after STERM was recognised; CAS (and
 --   RAS without page mode) rise on that edge. After RAS rises, it stays high
 --   for at least two edges (80 ns at 25 MHz) before it is asserted again.
---   Page hit: CAS and STERM low on f1 (read), or WE low on f1 and CAS and
---   STERM low on f2 (write). Page miss: RAS high on f1, low again on f3.
+--   Page hit: STERM low on f1, with CAS (read) or WE (write). The 68030
+--   drives write data only after r1, too late for a CAS on f1, and takes it
+--   away after r3, too early for a CAS on f2. So CAS of a write falls on r2
+--   and rises, with WE, on f3. Page miss: RAS high on f1, low again on f3.
 --
--- Page mode differs from the Commodore chip in three points: a write on a
--- page hit takes 4 clocks (3), a page miss at 16 MHz takes 6 clocks (5), and
--- the Super DMAC never uses an open page. DMA cycles are always standard
--- cycles, exactly as without page mode.
+-- Page mode differs from the Commodore chip in two points: a page miss at
+-- 16 MHz takes 6 clocks (5), and the Super DMAC never uses an open page. DMA
+-- cycles are always standard cycles, exactly as without page mode.
 ----------------------------------------------------------------------------------
 library IEEE;
 use IEEE.STD_LOGIC_1164.ALL;
@@ -81,14 +84,14 @@ architecture Behavioral of RAMSEY is
     subtype st_t is std_logic_vector(3 downto 0);
     constant S_IDLE : st_t := "0000";   -- waiting, all RAS high
     constant S_ACC1 : st_t := "0001";   -- RAS low, next: CAS low
-    constant S_ACC2 : st_t := "0011";   -- 5-clock access or page hit write: next: CAS low + STERM
+    constant S_ACC2 : st_t := "0011";   -- 5-clock access: next: STERM. With STERM low: page hit write
     constant S_BEAT : st_t := "0111";   -- LAT (STERM low) or GAP (STERM high)
     constant S_OPEN : st_t := "0110";   -- waiting with the page open (one RAS low), PAGE_MODE only
     constant S_PRE  : st_t := "0100";   -- RAS precharge
     constant S_REF1 : st_t := "1100";   -- CBR refresh: CAS low, next: RAS low
     constant S_REF2 : st_t := "1110";
     constant S_REF3 : st_t := "1010";
-    constant S_REF4 : st_t := "1000";   -- next: RAS and CAS high
+    constant S_REF4 : st_t := "1000";   -- next: RAS high, CAS one clock later
     signal state : st_t;
     attribute fsm_extract : string;
     attribute fsm_extract of state : signal is "no";
@@ -110,7 +113,8 @@ architecture Behavioral of RAMSEY is
     signal as_set : std_logic;            -- DMA cycle with AS low
 
     -- DRAM side
-    signal ras_r, cas_r : std_logic_vector(3 downto 0);
+    signal ras_r : std_logic_vector(3 downto 0);
+    signal cas_r : std_logic_vector(3 downto 0) := "1111";
     signal we_r, sterm_r, cback_r : std_logic;
     signal rowsel : std_logic := '1';
     signal row0 : std_logic;                     -- lowest row address bit
@@ -121,6 +125,8 @@ architecture Behavioral of RAMSEY is
     signal ras_sel, lanes : std_logic_vector(3 downto 0);
     signal miss_lo, miss_hi, stay, five, cb_ok : std_logic;
     signal n_idle, n_hit, n_miss, n_cl, term_go, beat_end : std_logic;
+    signal whit : std_logic;                     -- write on a page hit, f1 to f2
+    signal cas_ar : std_logic_vector(3 downto 0);  -- CAS low on the rising edge
     signal st_tgl : st_t;
 
     -- refresh
@@ -141,7 +147,7 @@ architecture Behavioral of RAMSEY is
     -- them into every equation that uses them (saves product terms)
     attribute KEEP : string;
     attribute KEEP of qas, miss_lo, miss_hi, stay, cb_ok, lanes, ras_sel, rcnt_end,
-                      n_idle, n_hit, n_miss, n_cl,
+                      n_idle, n_hit, n_miss, n_cl, whit,
                       reg_page, dma_hit, dma_hi, cfg_sel, dma_sel, as_set : signal is "TRUE";
 
 begin
@@ -428,15 +434,15 @@ begin
     -- STERM (and CBACK) go low on this edge
     term_go <= '1' when (state = S_ACC1 and five = '0') or state = S_ACC2
                      or (state = S_BEAT and sterm_r = '1' and nAS = '0')
-                     or (n_hit = '1' and qas = '1' and RW = '1') else '0';
+                     or (n_hit = '1' and qas = '1') else '0';
     -- the access ends on this edge: last long word latched, or AS gone in GAP
     beat_end <= '1' when (sterm_r = '0' and cback_r = '1')
                       or (state = S_BEAT and sterm_r = '1' and nAS = '1') else '0';
 
     -- state transitions, as the bits that toggle:
     --   IDLE -> ACC1 (access) | PRE (refresh)
-    --   OPEN -> BEAT (hit read) | ACC2 (hit write) | PRE (miss, refresh)
-    --   ACC1 -> ACC2 (5 clocks) | BEAT;  ACC2 -> BEAT
+    --   OPEN -> BEAT (hit read) | ACC2 with STERM low (hit write) | PRE (miss, refresh)
+    --   ACC1 -> ACC2 (5 clocks) | BEAT;  ACC2 -> BEAT | OPEN (hit write)
     --   BEAT -> BEAT (burst) | OPEN (page stays open) | PRE
     --   PRE  -> REF1 (refresh) | IDLE;  REF1 -> REF2 -> REF3 -> REF4 -> PRE
     st_tgl(3) <= '1' when (state = S_PRE and refreq = '1') or state = S_REF4 else '0';
@@ -458,7 +464,6 @@ begin
         if PWRUP = '0' then
             state <= S_IDLE;
             ras_r <= "1111";
-            cas_r <= "1111";
             we_r <= '1';
             sterm_r <= '1';
             cback_r <= '1';
@@ -477,20 +482,6 @@ begin
                 end if;
             end loop;
 
-            ------------------------------------------------------------ CAS
-            for i in 0 to 3 loop
-                if cas_r(i) = '1' then
-                    if ((state = S_ACC1 or state = S_ACC2) and lanes(i) = '0')
-                       or (n_hit = '1' and qas = '1' and RW = '1')
-                       or (state = S_BEAT and sterm_r = '1' and nAS = '0')
-                       or (state = S_PRE and refreq = '1') then
-                        cas_r(i) <= '0';
-                    end if;
-                elsif sterm_r = '0' or state = S_REF4 then
-                    cas_r(i) <= '1';
-                end if;
-            end loop;
-
             ------------------------------- STERM, CBACK: low for one clock (LAT)
             if sterm_r = '0' then
                 sterm_r <= '1';
@@ -503,15 +494,65 @@ begin
                 cback_r <= '0';
             end if;
 
-            --------------------------- WE: low from the start of a write to LAT
+            ------------------ WE: low from the start of a write to the clock
+            -- after LAT. All states of an access have state(0) set; the state
+            -- after LAT (S_OPEN or S_PRE) does not. On a page hit, WE and CAS
+            -- rise together; a refresh lowers RAS two clocks later at the
+            -- earliest.
             if we_r = '0' then
-                if sterm_r = '0' then we_r <= '1'; end if;
+                if state(0) = '0' then we_r <= '1'; end if;
             elsif (n_idle = '1' or n_hit = '1') and qas = '1' and RW = '0' then
                 we_r <= '0';
             end if;
 
         end if;
     end process;
+
+    ---------------------------------------------------------------- CAS
+    -- Write on a page hit (3 clocks): WE and STERM go low on f1, the 68030
+    -- sees STERM on r2 and ends the cycle on f2. Its data is valid from
+    -- r1 + 20 ns (f1 at 25 MHz; a 74F245 later at the DRAM) until r3 + 3 ns,
+    -- and the DRAM wants it from CAS low (tDS = 0) until 15 ns later (tDH).
+    -- Neither f1 nor f2 fits, so CAS has to fall on r2: while the clock is
+    -- high between r2 and f2, it pulls the CAS flip-flops low through their
+    -- asynchronous input (15.3 ns from the clock pin to CAS at most). On f2
+    -- they simply stay low; CAS and WE rise on f3.
+    --
+    -- whit comes from flip-flops that change on f1 and f2, when the clock
+    -- has just gone low. It has its own macrocell, so it always arrives
+    -- after the clock: no glitch on f1 and none on f2.
+    whit <= '1' when PAGE_MODE and state = S_ACC2 and sterm_r = '0' else '0';
+
+    cas_gen: for i in 0 to 3 generate
+        cas_ar(i) <= whit and CLK and not lanes(i);
+
+        -- No PWRUP input: the flip-flops power up as 1, and S_IDLE, where
+        -- PWRUP holds the state machine, sets them as well. That and the
+        -- late rise after a refresh keep CAS at the six product terms it had
+        -- before (v1: the CAS and RAS function block has none to spare).
+        cas_proc: process(CLK, cas_ar)
+        begin
+            if cas_ar(i) = '1' then
+                cas_r(i) <= '0';
+            elsif falling_edge(CLK) then
+                if cas_r(i) = '1' then
+                    if ((state = S_ACC1 or state = S_ACC2) and lanes(i) = '0')
+                       or (n_hit = '1' and qas = '1' and RW = '1')
+                       or (state = S_BEAT and sterm_r = '1' and nAS = '0')
+                       or (state = S_PRE and refreq = '1') then
+                        cas_r(i) <= '0';
+                    end if;
+                -- high again: LAT (not the one of a page hit write, which is
+                -- in S_ACC2), or any of S_IDLE, S_OPEN and S_PRE: the clock
+                -- after a page hit write (S_OPEN) and the clock after a
+                -- refresh (S_PRE, one clock after RAS)
+                elsif (sterm_r = '0' and state(2) = '1')
+                      or (state(3) = '0' and state(0) = '0') then
+                    cas_r(i) <= '1';
+                end if;
+            end if;
+        end process;
+    end generate;
 
     -- burst long word counter (no reset: it is only ever non-zero inside a burst)
     offs_proc: process(CLK)

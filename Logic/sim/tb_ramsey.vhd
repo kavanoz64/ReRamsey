@@ -5,13 +5,15 @@
 --   terminated by STERM, burst fills with CBREQ/CBACK, asynchronous cycles to
 --   the RAMSEY/Gary registers (a small Gary model terminates $00DExxxx)
 -- * DRAM model for 4 banks of 1M x 4 parts (80 ns grade) that checks the
---   datasheet timing (tRAS, tRP, tRCD, tRAH, tASC, tCAH, tCP, tWCS, tCSR,
---   tCHR, WE during CBR refresh, refresh interval) and delivers read data no
---   earlier than tRAC/tCAC/tAA allow, through a 74F245 delay
+--   datasheet timing (tRAS, tRP, tRCD, tRAH, tASC, tCAH, tCP, tRSH, tWCS,
+--   tWCH, tDS, tDH, tCSR, tCHR, WE during CBR refresh, refresh interval) and
+--   delivers read data no earlier than tRAC/tCAC/tAA allow, through a 74F245
+--   delay
 -- * DMA model for the Super DMAC to check the address counter
 --
--- Prints the number of clocks per access and the read data margin at the
--- CPU latch edge. Ends with "TB RESULT: PASS" or "TB RESULT: FAIL (n errors)".
+-- Prints the number of clocks per access, the read data margin at the CPU
+-- latch edge and the write data hold margin at the DRAM. Ends with
+-- "TB RESULT: PASS" or "TB RESULT: FAIL (n errors)".
 ----------------------------------------------------------------------------------
 library IEEE;
 use IEEE.STD_LOGIC_1164.ALL;
@@ -24,7 +26,9 @@ entity tb_ramsey is
         RSIZE_IN  : integer := 1;      -- 1 = 1M x 4 DRAMs
         LOOP_NS   : integer := 8;      -- CLK_GEN_OUT -> CLK_GEN_IN delay (old firmware)
         AS_NS     : integer := 10;     -- clock low to AS asserted (68030: 3..18)
+        ASN_NS    : integer := 8;      -- clock low to AS negated (68030-25: 0..18)
         A_NS      : integer := 10;     -- clock high to address, FC, SIZE, R/W valid (68030-25: 0..20)
+        D_NS      : integer := 20;     -- clock high to write data valid (68030-25: max 20, 68030-20: max 25)
         NEW_FW    : integer := 1;      -- 0: old firmware (no register/page/burst tests)
         DRAM_NS   : integer := 80;     -- DRAM speed grade (80 or 60)
         PAGE      : integer := 1       -- 0: RAMSEY built with PAGE_MODE => false
@@ -44,6 +48,8 @@ architecture sim of tb_ramsey is
     constant tCP  : time := 10 ns;  constant tCSR : time := 10 ns;
     constant tCHR : time := 15 ns;  constant tWCS : time := 0 ns;
     constant tDS  : time := 0 ns;   constant tREF : time := 15625 ns;
+    constant tDH  : time := 15 ns;  constant tWCH : time := 15 ns;
+    constant tRSH : time := DRAM_NS * 250 ps;
     constant tRASmax : time := 10 us;   -- also the longest time a page may stay open
     constant tBUF : time := 6 ns;   -- 74F245
     constant tSU_CPU : time := 2 ns; -- 68030 #27 data in to clock low
@@ -61,6 +67,9 @@ architecture sim of tb_ramsey is
     signal MA : std_logic_vector(9 downto 0);
     signal SPEED_s, RSIZE_s : std_logic;
     signal ref_cnt : integer := 0;      -- CBR refresh cycles seen by the DRAM model
+    signal t_wr_cas : time := -1 us;    -- last CAS edge of a write
+    signal wr_hold : time := 1 us;      -- shortest time the write data stayed after it
+    signal wr_drive : time := 1 us;     -- shortest time the 74F245 stayed on after it
 
     -- drivers
     signal cpu_A : std_logic_vector(31 downto 0) := (others => 'Z');
@@ -201,6 +210,9 @@ begin
             if nWE /= we_prev and nWE = '0' then
                 t_we_fall := now;
             end if;
+            if nWE /= we_prev and nWE = '1' and writing and now - t_cas_fall < tWCH then
+                terr("tWCH violated (" & time'image(now - t_cas_fall) & ")");
+            end if;
 
             -- RAS falling (any bank)
             if RAS /= ras_prev then
@@ -232,6 +244,9 @@ begin
                         end if;
                         if now - t_ras_fall > tRASmax then
                             terr("RAS low for " & time'image(now - t_ras_fall) & " (max 10 us)");
+                        end if;
+                        if not cbr and now - t_cas_fall < tRSH then
+                            terr("tRSH violated (" & time'image(now - t_cas_fall) & ")");
                         end if;
                         if cbr and now - t_ras_fall < tCHR + 0 ns and CAS = "1111" then
                             null;
@@ -276,6 +291,7 @@ begin
                             if is_X(d(l * 8 + 7 downto l * 8)) then terr("write data not valid at CAS (tDS)"); end if;
                             tag(idx) := tg;
                             writing := true;
+                            t_wr_cas <= now;
                         else
                             writing := false;
                             -- read data valid after tRAC/tCAC/tAA, plus the 74F245
@@ -296,6 +312,29 @@ begin
             end if;
             ras_prev := RAS; cas_prev := CAS; we_prev := nWE; ma_prev := MA;
         end process;
+
+        -- Write data hold. The DRAM latches the data on the CAS edge and
+        -- wants it for tDH after it. Checked on the CPU side of the 74F245,
+        -- which is the safe side: the buffer only passes a change on later.
+        process(DB)
+        begin
+            if now > 0 ns and t_wr_cas >= 0 ns and now - t_wr_cas < wr_hold then
+                wr_hold <= now - t_wr_cas;
+                if now - t_wr_cas < tDH then
+                    err("DRAM tDH violated: write data gone " & time'image(now - t_wr_cas) & " after CAS at " & time'image(now));
+                end if;
+            end if;
+        end process;
+
+        -- BUFEN turns the 74F245 off when AS goes away. From then on only the
+        -- bus capacitance holds the data at the DRAM, which is plenty for
+        -- tDH; this just reports how long the buffers still drive.
+        process(nBUFEN)
+        begin
+            if To_X01(nBUFEN) = '1' and t_wr_cas >= 0 ns and now - t_wr_cas < wr_drive then
+                wr_drive <= now - t_wr_cas;
+            end if;
+        end process;
     end block;
 
     ---------------------------------------------------------- CPU and DMA
@@ -305,6 +344,7 @@ begin
         variable margin : time;
         variable worst_margin : time := 1 us;
         variable t0 : time;
+        variable quiet : boolean := false;   -- no TIMING line per cycle (long runs)
         variable dma_clocks : integer;       -- length of the last DMA cycle, 0: with a refresh
 
         -- one 68030 bus cycle. burst: number of long words requested (1 or 4)
@@ -339,7 +379,7 @@ begin
             if burst > 1 then cpu_CBREQ <= '0' after AS_NS * 1 ns; end if;
             clocks := 1;
             wait until rising_edge(CLK);                        -- S2
-            if not rd then cpu_D <= wdata after 15 ns; end if;
+            if not rd then cpu_D <= wdata after D_NS * 1 ns; end if;
             loop
                 if To_X01(nSTERM) = '0' then
                     cb := To_X01(nCBACK);
@@ -381,12 +421,12 @@ begin
                 clocks := clocks + 1;
                 if clocks > 40 then err(label_s & ": no termination"); exit; end if;
             end loop;
-            cpu_AS <= '1' after 8 ns;
-            cpu_CBREQ <= '1' after 8 ns;
+            cpu_AS <= '1' after ASN_NS * 1 ns;
+            cpu_CBREQ <= '1' after ASN_NS * 1 ns;
             cpu_D <= (others => 'Z') after 15 ns;
             wait until rising_edge(CLK);                         -- next S0
             clocks := (now - t0) / TCLK;
-            if not term_async then
+            if not term_async and not quiet then
                 report "TIMING " & label_s & ": " & integer'image(clocks) & " clocks, "
                     & integer'image(beats) & " long word(s)";
                 -- a refresh inside the cycle makes it longer (and closes the page)
@@ -471,7 +511,9 @@ begin
         variable n_std : integer;
         variable base : std_logic_vector(31 downto 0);
         variable n_rd, n_wr, n_miss, n_bhit : integer;
+        variable n_fast : integer;
         variable tested : boolean;
+        variable wadr, wval : std_logic_vector(31 downto 0);
         -- upper control register bits: refresh rate for the clock (a page stays
         -- open until the next refresh, so 10 us at most), skip off
         variable ctl : std_logic_vector(3 downto 0);
@@ -545,7 +587,7 @@ begin
             -- without PAGE_MODE the bit reads back 0 and every access is a
             -- standard one
             if PAGE = 1 then
-                n_rd := 3; n_wr := 4;
+                n_rd := 3; n_wr := 3;
                 n_miss := n_std + 2;        -- RAS precharge first (spec: 7 at 25 MHz)
                 n_bhit := 9;                -- burst on a hit: 3 + 3 * 2
             else
@@ -586,6 +628,40 @@ begin
                 -- a write that misses
                 wr32(plus(base, x"00002010"), x"600DCAFE", "page: write miss", n_miss);
                 rd32(plus(base, x"00002010"), x"600DCAFE", "page: read hit after write miss", n_rd);
+
+                -- Hit writes back to back, over several refresh intervals: a
+                -- refresh request arrives in every phase of the 3 clock write.
+                -- Only the write that waits for a refresh may take longer.
+                -- (64 long words: all the DRAM model keeps apart in one row)
+                n_fast := 0;
+                quiet := true;
+                for pass in 0 to 3 loop
+                    for i in 0 to 63 loop
+                        wadr := plus(base, std_logic_vector(to_unsigned(16#3000# + i * 4, 32)));
+                        wval := std_logic_vector(to_unsigned(16#35000000# + pass * 65536 + i * 257, 32));
+                        wr32(wadr, wval, "page: write run", 0);
+                        if clocks = n_wr then n_fast := n_fast + 1; end if;
+                    end loop;
+                end loop;
+                report "TIMING page: write run: " & integer'image(n_fast) & " of 256 writes in "
+                    & integer'image(n_wr) & " clocks";
+                if n_fast < 240 then
+                    err("page: write run: only " & integer'image(n_fast) & " of 256 writes on a page hit");
+                end if;
+                for i in 0 to 63 loop
+                    wadr := plus(base, std_logic_vector(to_unsigned(16#3000# + i * 4, 32)));
+                    wval := std_logic_vector(to_unsigned(16#35000000# + 3 * 65536 + i * 257, 32));
+                    rd32(wadr, wval, "page: read after write run", 0);
+                end loop;
+                -- write, read it back at once, pause of 0..2 clocks
+                for i in 0 to 63 loop
+                    wadr := plus(base, std_logic_vector(to_unsigned(16#3000# + i * 4, 32)));
+                    wval := std_logic_vector(to_unsigned(16#5A000000# + i * 65793, 32));
+                    wr32(wadr, wval, "page: write, then read", 0);
+                    rd32(wadr, wval, "page: write, then read", 0);
+                    idle(i mod 3);
+                end loop;
+                quiet := false;
 
                 -- Page mode switched off while a page is open: the next
                 -- access must close the page, not use it.
@@ -718,6 +794,8 @@ begin
         rd32(plus(base, x"00000000"), x"11A53344", "read after 1200 idle clocks", 0);   -- may collide with a refresh
 
         report "READ DATA MARGIN: worst " & time'image(worst_margin) & " before the CPU latch edge";
+        report "WRITE DATA MARGIN: data stays at least " & time'image(wr_hold) & " after CAS (tDH " & time'image(tDH) & ")";
+        report "WRITE DATA MARGIN: 74F245 on for at least " & time'image(wr_drive) & " after CAS";
         if errors = 0 then
             report "TB RESULT: PASS";
         else
