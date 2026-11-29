@@ -361,19 +361,22 @@ begin
             end if;
         end process;
     end generate;
+    -- leave the page open after this access (never behind a DMA cycle)
+    stay <= cfg_page and nOWN;
+
     -- Page comparator. Only looked at in S_OPEN, where exactly one RAS is low.
     -- A miss is: other row, other bank (the RAS of the addressed bank is
-    -- high), or a DMA cycle (the SDMAC always gets standard cycles, with the
-    -- same timing as without page mode). In two halves, so that each fits
-    -- into one macrocell with the product terms of one or two neighbours.
+    -- high), or stay not set: a DMA cycle (the SDMAC always gets standard
+    -- cycles, with the same timing as without page mode), or page mode
+    -- switched off while the page was open. So a hit always leaves the page
+    -- open. In two halves, so that each fits into one macrocell with the
+    -- product terms of one or two neighbours.
     miss_lo <= '1' when not PAGE_MODE or A(15 downto 12) /= row_l(15 downto 12)
                         or row0 /= row_l(11) else '0';
     miss_hi <= '1' when not PAGE_MODE or A(20 downto 16) /= row_l(20 downto 16)
-                        or (ras_r and not ras_sel) /= "0000" or nOWN = '0' else '0';
+                        or (ras_r and not ras_sel) /= "0000" or stay = '0' else '0';
 
     five <= SPEED and not cfg_skip;
-    -- leave the page open after this access (never behind a DMA cycle)
-    stay <= cfg_page and nOWN;
 
     -- byte lanes to write (MC68030 UM table 7-4); reads use all four
     lanes_proc: process(RW, SIZE, A)

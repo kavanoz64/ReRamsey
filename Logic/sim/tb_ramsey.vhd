@@ -305,6 +305,7 @@ begin
         variable margin : time;
         variable worst_margin : time := 1 us;
         variable t0 : time;
+        variable dma_clocks : integer;       -- length of the last DMA cycle, 0: with a refresh
 
         -- one 68030 bus cycle. burst: number of long words requested (1 or 4)
         procedure cycle(addr : std_logic_vector(31 downto 0);
@@ -422,8 +423,12 @@ begin
         procedure dma_cycle(rd : boolean; wdata : std_logic_vector(31 downto 0);
                             term : string; l : string) is
             variable n : integer := 0;
+            variable t_start : time;
+            variable ref0 : integer;
         begin
             wait until rising_edge(CLK);
+            t_start := now;
+            ref0 := ref_cnt;
             if rd then cpu_RW <= '1' after 10 ns; else cpu_RW <= '0' after 10 ns; end if;
             dma_SIZE1 <= '0' after 10 ns;                        -- long word
             wait until falling_edge(CLK);
@@ -450,6 +455,8 @@ begin
             dev_dsack0 <= 'Z' after 10 ns; dev_dsack1 <= 'Z' after 10 ns;
             cpu_D <= (others => 'Z') after 15 ns;
             wait until rising_edge(CLK);
+            dma_clocks := (now - t_start) / TCLK;
+            if ref_cnt /= ref0 then dma_clocks := 0; end if;
         end procedure;
 
         procedure check_dma_adr(expect : std_logic_vector(31 downto 0); l : string) is
@@ -464,6 +471,7 @@ begin
         variable n_std : integer;
         variable base : std_logic_vector(31 downto 0);
         variable n_rd, n_wr, n_miss, n_bhit : integer;
+        variable tested : boolean;
         -- upper control register bits: refresh rate for the clock (a page stays
         -- open until the next refresh, so 10 us at most), skip off
         variable ctl : std_logic_vector(3 downto 0);
@@ -578,6 +586,17 @@ begin
                 -- a write that misses
                 wr32(plus(base, x"00002010"), x"600DCAFE", "page: write miss", n_miss);
                 rd32(plus(base, x"00002010"), x"600DCAFE", "page: read hit after write miss", n_rd);
+
+                -- Page mode switched off while a page is open: the next
+                -- access must close the page, not use it.
+                wr32(plus(base, x"00003000"), x"0FF00FF0", "page: write before page mode off", 0);
+                wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control: page mode off, page open");
+                wr32(plus(base, x"00003004"), x"0FF0CAFE", "page: write after page mode off", 0);
+                if clocks = n_wr then err("page: page hit with page mode off"); end if;
+                if RAS /= "1111" then err("page: page left open with page mode off"); end if;
+                rd32(plus(base, x"00003004"), x"0FF0CAFE", "page: read after page mode off", 0);
+                rd32(plus(base, x"00003000"), x"0FF00FF0", "page: read after page mode off", 0);
+                wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001", "control: page mode");
             end if;
             idle(2);
             -- refresh must close the page; keep reading the same page for a while
@@ -641,20 +660,48 @@ begin
                 -- The SDMAC always gets standard cycles: an open page is
                 -- closed first and no page stays open behind a DMA cycle.
                 wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001", "control: page mode");
-                rd32(plus(base, x"00000000"), x"11A53344", "page+DMA: open a page", 0);
-                wr8(x"00DD000C", base(31 downto 24), "DMA counter byte 0");
-                wr8(x"00DD000D", base(23 downto 16), "DMA counter byte 1");
-                wr8(x"00DD000E", x"00", "DMA counter byte 2");
-                wr8(x"00DD000F", x"20", "DMA counter byte 3");
-                wait until rising_edge(CLK);
-                cpu_A <= (others => 'Z') after 5 ns; cpu_FC <= "ZZZ" after 5 ns;
-                cpu_SIZE <= "ZZ" after 5 ns;
-                nOWN <= '0' after 10 ns;
-                idle(2);
-                dma_cycle(false, x"A1A1A1A1", "sterm", "page+DMA: write into the open page");
-                if RAS /= "1111" then err("page+DMA: page left open behind a DMA cycle"); end if;
+                -- Open a page right before the bus goes to the SDMAC. A
+                -- refresh can get in the way: it closes the page before the
+                -- DMA cycle (or is still running: all RAS low), or it falls
+                -- into the DMA cycle (dma_clocks = 0). Then the cycle shows
+                -- nothing, so do it again; the next refresh is more than 100
+                -- clocks away then.
+                tested := false;
+                for attempt in 1 to 3 loop
+                    wr8(x"00DD000C", base(31 downto 24), "DMA counter byte 0");
+                    wr8(x"00DD000D", base(23 downto 16), "DMA counter byte 1");
+                    wr8(x"00DD000E", x"00", "DMA counter byte 2");
+                    wr8(x"00DD000F", x"20", "DMA counter byte 3");
+                    rd32(plus(base, x"00000000"), x"11A53344", "page+DMA: open a page", 0);
+                    wait until rising_edge(CLK);
+                    cpu_A <= (others => 'Z') after 5 ns; cpu_FC <= "ZZZ" after 5 ns;
+                    cpu_SIZE <= "ZZ" after 5 ns;
+                    nOWN <= '0' after 10 ns;
+                    idle(2);
+                    if RAS = "1110" then
+                        dma_cycle(false, x"A1A1A1A1", "sterm", "page+DMA: write into the open page");
+                        if RAS /= "1111" then err("page+DMA: page left open behind a DMA cycle"); end if;
+                        tested := dma_clocks /= 0;
+                    end if;
+                    exit when tested or attempt = 3;
+                    nOWN <= '1';
+                    dma_SIZE1 <= 'Z';
+                    idle(2);
+                    cpu_FC <= "101"; cpu_SIZE <= "00";
+                end loop;
+                if not tested then err("page+DMA: no DMA cycle into an open page without a refresh"); end if;
+                report "TIMING page+DMA: write into the open page: " & integer'image(dma_clocks) & " clocks";
+                if dma_clocks /= 0 and dma_clocks /= n_miss then
+                    err("page+DMA: DMA cycle into the open page took " & integer'image(dma_clocks)
+                        & " clocks, expected " & integer'image(n_miss) & " (page closed first)");
+                end if;
                 dma_cycle(false, x"B2B2B2B2", "sterm", "page+DMA: write");
                 if RAS /= "1111" then err("page+DMA: page left open behind a DMA cycle"); end if;
+                report "TIMING page+DMA: write: " & integer'image(dma_clocks) & " clocks";
+                if dma_clocks /= 0 and dma_clocks < n_std then
+                    err("page+DMA: DMA cycle took " & integer'image(dma_clocks)
+                        & " clocks, a standard cycle takes " & integer'image(n_std));
+                end if;
                 nOWN <= '1';
                 dma_SIZE1 <= 'Z';
                 idle(2);
