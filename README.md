@@ -83,9 +83,17 @@ instead of two before the new row is opened.
   register it is cleared at power-up and survives a keyboard reset.
 - **Do not set it on a Commodore RAMSEY.** There, bit 7 is TEST. Both chips
   report version `$0F`, so software cannot tell them apart by that register.
+  `tools/ramsey` tells them apart by how they take a register change, and
+  only sets the bit on a ReRamsey.
 
 A build without page mode is possible (`PAGE_MODE=false`, see `build.sh`).
 Bits 0 and 7 then always read back 0.
+
+### Changing the settings
+
+`tools/ramsey/` has a Shell command for the Amiga that shows the register,
+tries on the installed RAM which settings work, and sets them, bit 7
+included. See `tools/ramsey/README.md`.
 
 ## Boards
 
@@ -217,6 +225,7 @@ settings as extra arguments, for example `TCLK_NS=60 RSPEED=0` for 16 MHz, or
 | `KiCAD/` | v1 schematic and PCB |
 | `Logic/` | firmware source, pin files, JED files, build script |
 | `Logic/sim/` | testbench and simulation scripts |
+| `tools/ramsey/` | `ramsey`, an AmigaOS command to show, test and change the RAMSEY settings |
 | `Docs/` | RAMSEY specification and Fat Ramsey reference material |
 
 ## License
@@ -224,6 +233,7 @@ settings as extra arguments, for example `TCLK_NS=60 RSPEED=0` for 16 MHz, or
 - Gateware (`Logic/`): [BSD-2-Clause](https://opensource.org/license/bsd-2-clause).
 - Hardware (`KiCAD/`, `KiCAD_v2/`):
   [CERN-OHL-P-2.0](https://ohwr.org/cern_ohl_p_v2.txt).
+- Software (`tools/`): [BSD-2-Clause](https://opensource.org/license/bsd-2-clause).
 
 Exceptions:
 - `KiCAD_v2/PLCCplug.3dshapes/PLCCplug-84pin.wrl` comes from
