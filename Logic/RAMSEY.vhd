@@ -9,8 +9,12 @@
 --     with 256K x 4) takes 3 clocks, read or write; a page miss takes 7
 --     clocks at 25 MHz and 6 at 16 MHz. A refresh closes the page, so the
 --     refresh rate limits how long RAS stays low.
---     PAGE_MODE => false builds without it; bit 0 of the control register
---     then reads back 0.
+--     With bit 7 of the control register set (fast page miss, not in the
+--     Commodore chip, where the bit is TEST), a page miss takes one clock
+--     less: RAS is high for one clock instead of two. That is 40 ns at
+--     25 MHz, the precharge time of 60 ns DRAMs.
+--     PAGE_MODE => false builds without page mode; bits 0 and 7 of the
+--     control register then read back 0.
 --   * 68030 burst mode (CBREQ/CBACK, 2 clocks per extra long word) with Wrap
 --   * CAS-before-RAS refresh, interval from control register bits 6:5
 --   * control register at $00DE0003, version register ($0F) at $00DE0043
@@ -34,7 +38,8 @@
 --   Page hit: STERM low on f1, with CAS (read) or WE (write). The 68030
 --   drives write data only after r1, too late for a CAS on f1, and takes it
 --   away after r3, too early for a CAS on f2. So CAS of a write falls on r2
---   and rises, with WE, on f3. Page miss: RAS high on f1, low again on f3.
+--   and rises, with WE, on f3. Page miss: RAS high on f1, low again on f3
+--   (on f2 with fast page miss).
 --
 -- Page mode differs from the Commodore chip in two points: a page miss at
 -- 16 MHz takes 6 clocks (5), and the Super DMAC never uses an open page. DMA
@@ -104,6 +109,7 @@ architecture Behavioral of RAMSEY is
     alias  cfg_size  : std_logic is cfg(3);   -- 1: 1M x 4 DRAMs
     alias  cfg_skip  : std_logic is cfg(4);
     alias  cfg_rr    : std_logic_vector(1 downto 0) is cfg(6 downto 5);
+    alias  cfg_fast  : std_logic is cfg(7);   -- page miss with one clock of RAS precharge
 
     -- decode
     signal fc_ok, ramsel, qas : std_logic;
@@ -220,9 +226,10 @@ begin
             -- was asserted. A reload while AS is going away writes the same
             -- (still valid) data again.
             elsif reg_q = '1' and nAS = '0' and RW = '0' and cfg_hit = '1' then
-                cfg <= '0' & D(6 downto 0);     -- bit 7 (TEST) is not implemented
+                cfg <= D;       -- bit 7 is fast page miss, not TEST as in the Commodore chip
                 if not PAGE_MODE then
                     cfg(0) <= '0';
+                    cfg(7) <= '0';
                 end if;
             end if;
         end if;
@@ -450,12 +457,14 @@ begin
     -- state transitions, as the bits that toggle:
     --   IDLE -> ACC1 (access) | PRE (refresh)
     --   OPEN -> BEAT (hit read) | ACC2 with STERM low (hit write) | PRE (miss, refresh)
+    --           | IDLE (fast page miss: the access starts one clock earlier)
     --   ACC1 -> ACC2 (5 clocks) | BEAT;  ACC2 -> BEAT | OPEN (hit write)
     --   BEAT -> BEAT (burst) | OPEN (page stays open) | PRE
     --   PRE  -> REF1 (refresh) | IDLE;  REF1 -> REF2 -> REF3 -> REF4 -> PRE
     st_tgl(3) <= '1' when (state = S_PRE and refreq = '1') or state = S_REF4 else '0';
     st_tgl(2) <= '1' when (state = S_IDLE and refreq = '1')
                        or (n_hit = '1' and qas = '1' and RW = '0')
+                       or (n_miss = '1' and qas = '1' and cfg_fast = '1')
                        or (state = S_ACC1 and five = '0') or state = S_ACC2
                        or (state = S_PRE and refreq = '0')
                        or state = S_REF2 or state = S_REF4 else '0';

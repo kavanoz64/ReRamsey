@@ -34,7 +34,7 @@ ReRamsey follows the Commodore RAMSEY specification (390541-07, in `Docs/`):
 | 3 | DRAM size: 1 = 1M×4, 0 = 256K×4 | from the RSIZE jumper |
 | 4 | skip mode (4 clocks at 25 MHz) | 0 |
 | 6:5 | refresh every 154 / 238 / 380 clocks / off (00 / 01 / 10 / 11) | 00 at 16 MHz, 01 at 25 MHz |
-| 7 | unused, reads 0 | 0 |
+| 7 | fast page miss (not in the Commodore chip, see below) | 0 |
 
 Software sets the other bits after reset. Turn on skip mode only if all DRAMs
 are 60 ns or faster.
@@ -69,8 +69,23 @@ to be closed first. Page mode therefore only pays off when most accesses hit.
 One timing differs from the Commodore chip: a page miss at 16 MHz takes 6
 clocks instead of 5.
 
+#### Fast page miss
+
+Bit 7 of the control register shortens a page miss by one clock: 6 clocks at
+25 MHz (5 with skip mode) and 5 at 16 MHz. RAS then stays high for one clock
+instead of two before the new row is opened.
+
+- At 25 MHz one clock is 40 ns. That is the RAS precharge time of 60 ns DRAMs
+  and too short for slower ones (80 ns DRAMs need 60 ns), so set the bit only
+  with 60 ns DRAMs. At 16 MHz one clock is 60 ns, which is enough for 80 ns
+  DRAMs and what the Commodore chip does there.
+- The bit only has an effect together with page mode. Like the rest of the
+  register it is cleared at power-up and survives a keyboard reset.
+- **Do not set it on a Commodore RAMSEY.** There, bit 7 is TEST. Both chips
+  report version `$0F`, so software cannot tell them apart by that register.
+
 A build without page mode is possible (`PAGE_MODE=false`, see `build.sh`).
-Bit 0 then always reads back 0.
+Bits 0 and 7 then always read back 0.
 
 ## Boards
 

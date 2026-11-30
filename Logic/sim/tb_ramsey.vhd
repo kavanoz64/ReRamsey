@@ -43,7 +43,8 @@ architecture sim of tb_ramsey is
     -- DRAM parameters (80 ns grade: KM44C1000-8 / TC514400-80, 60 ns grade -6)
     constant tRAC : time := DRAM_NS * 1 ns;      constant tCAC : time := DRAM_NS * 250 ps;
     constant tAA  : time := DRAM_NS * 500 ps;    constant tRAS : time := DRAM_NS * 1 ns;
-    constant tRP  : time := DRAM_NS * 750 ps;    constant tRCD : time := 20 ns;
+    constant tRP  : time := (DRAM_NS - 20) * 1 ns;   -- 60 ns (80 ns grade), 40 ns (60 ns grade)
+    constant tRCD : time := 20 ns;
     constant tRAH : time := 10 ns;  constant tASC : time := 0 ns;
     constant tCAH : time := 15 ns;  constant tCAS : time := 20 ns;
     constant tCP  : time := 10 ns;  constant tCSR : time := 10 ns;
@@ -515,6 +516,10 @@ begin
         variable base : std_logic_vector(31 downto 0);
         variable n_rd, n_wr, n_miss, n_bhit : integer;
         variable n_fast : integer;
+        variable n_refp : integer;      -- clocks between two refresh requests
+        variable r0 : integer;          -- ref_cnt before a group of accesses
+        variable t_blk : time;
+        variable ctl_f : std_logic_vector(3 downto 0);   -- ctl with fast page miss (bit 7)
         variable tested : boolean;
         variable wadr, wval : std_logic_vector(31 downto 0);
         -- upper control register bits: refresh rate for the clock (a page stays
@@ -532,6 +537,8 @@ begin
 
         if RSPEED = 1 then n_std := 5; else n_std := 4; end if;
         if RSPEED = 1 then ctl := "0010"; else ctl := "0000"; end if;
+        if RSPEED = 1 then n_refp := 238; else n_refp := 154; end if;
+        ctl_f := '1' & ctl(2 downto 0);
         if NEW_FW = 0 then n_std := 0; end if;
         if RSIZE_IN = 1 then base := x"07000000"; else base := x"07C00000"; end if;
 
@@ -696,6 +703,92 @@ begin
                 rd32(plus(base, x"00003004"), x"0FF0CAFE", "page: read after page mode off", 0);
                 rd32(plus(base, x"00003000"), x"0FF00FF0", "page: read after page mode off", 0);
                 wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001", "control: page mode");
+
+                -- Fast page miss (control register bit 7): RAS stays high for
+                -- one clock instead of two, so a miss takes one clock less.
+                -- Only tried where one clock is long enough for the DRAMs of
+                -- this run: 60 ns parts at 25 MHz, all parts at 16 MHz.
+                -- Every group starts with the access that opens the page. A
+                -- refresh inside a group closes the page: then the group
+                -- shows nothing and is not counted.
+                if tRP <= TCLK then
+                    t_blk := now;
+                    wr8(x"00DE0003", ctl_f & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001", "control: page mode, fast miss");
+                    rd8(x"00DE0003", ctl_f & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001", "control readback, fast miss");
+                    n_fast := 0;
+                    for i in 0 to 5 loop
+                        r0 := ref_cnt;
+                        rd32(plus(base, x"00000004"), x"5566BEEF", "fast miss: open a page", 0);
+                        rd32(plus(base, x"0000100C"), x"DDEEFF00", "fast miss: read other row", 0);
+                        if ref_cnt = r0 then
+                            n_fast := n_fast + 1;
+                            if clocks /= n_miss - 1 then
+                                err("fast miss: read took " & integer'image(clocks) & " clocks, expected " & integer'image(n_miss - 1));
+                            end if;
+                        end if;
+                        r0 := ref_cnt;
+                        rd32(plus(base, x"0000100C"), x"DDEEFF00", "fast miss: open a page", 0);
+                        wr32(plus(base, x"00002010"), x"600DCAFE", "fast miss: write other row", 0);
+                        if ref_cnt = r0 then
+                            n_fast := n_fast + 1;
+                            if clocks /= n_miss - 1 then
+                                err("fast miss: write took " & integer'image(clocks) & " clocks, expected " & integer'image(n_miss - 1));
+                            end if;
+                        end if;
+                        -- a miss right behind a write on a page hit: CAS and
+                        -- WE of that write rise only one clock before
+                        r0 := ref_cnt;
+                        rd32(plus(base, x"00002010"), x"600DCAFE", "fast miss: open a page", 0);
+                        wr32(plus(base, x"00002010"), x"600DCAFE", "fast miss: hit write", 0);
+                        rd32(plus(base, x"00100008"), x"99AABBCC", "fast miss: read other bank after a hit write", 0);
+                        if ref_cnt = r0 then
+                            n_fast := n_fast + 1;
+                            if clocks /= n_miss - 1 then
+                                err("fast miss: read after a hit write took " & integer'image(clocks)
+                                    & " clocks, expected " & integer'image(n_miss - 1));
+                            end if;
+                        end if;
+                        idle(i);
+                    end loop;
+                    report "TIMING fast miss: " & integer'image(n_fast) & " of 18 page misses without a refresh, each in "
+                        & integer'image(n_miss - 1) & " clocks";
+                    if n_fast < 9 then
+                        err("fast miss: only " & integer'image(n_fast) & " page misses without a refresh");
+                    end if;
+                    -- together with skip mode: a 4 clock access and one clock
+                    -- of precharge
+                    if RSPEED = 1 then
+                        wr8(x"00DE0003", (ctl_f or "0001") & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001",
+                            "control: page mode, fast miss, skip");
+                        tested := false;
+                        for i in 0 to 3 loop
+                            r0 := ref_cnt;
+                            rd32(plus(base, x"00000004"), x"5566BEEF", "fast miss, skip: open a page", 0);
+                            rd32(plus(base, x"0000100C"), x"DDEEFF00", "fast miss, skip: read other row", 0);
+                            if ref_cnt = r0 then
+                                tested := true;
+                                if clocks /= 5 then
+                                    err("fast miss, skip: read took " & integer'image(clocks) & " clocks, expected 5");
+                                end if;
+                            end if;
+                            r0 := ref_cnt;
+                            rd32(plus(base, x"0000100C"), x"DDEEFF00", "fast miss, skip: open a page", 0);
+                            wr32(plus(base, x"00002010"), x"600DCAFE", "fast miss, skip: write other row", 0);
+                            if ref_cnt = r0 and clocks /= 5 then
+                                err("fast miss, skip: write took " & integer'image(clocks) & " clocks, expected 5");
+                            end if;
+                        end loop;
+                        if not tested then err("fast miss, skip: no page miss without a refresh"); end if;
+                    end if;
+                    wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "001", "control: page mode");
+                    -- Leave things as they were for the tests that follow: wait
+                    -- for a refresh to close the page, then until the refresh
+                    -- requests come at the same clocks as without this block.
+                    idle(n_refp + 8);
+                    while ((now - t_blk) / TCLK) mod n_refp /= 0 loop
+                        idle(1);
+                    end loop;
+                end if;
             end if;
             idle(2);
             -- refresh must close the page; keep reading the same page for a while
@@ -815,6 +908,16 @@ begin
         ------------------------------------------ refresh keeps running
         idle(1200);
         rd32(plus(base, x"00000000"), x"11A53344", "read after 1200 idle clocks", 0);   -- may collide with a refresh
+
+        -- bit 7 of the control register (fast page miss) reads back as
+        -- written; without PAGE_MODE it stays 0, like bit 0
+        if NEW_FW = 1 then
+            wr8(x"00DE0003", ctl_f & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control: fast miss, page mode off");
+            rd8(x"00DE0003", std_logic_vector(to_unsigned(PAGE, 1)) & ctl(2 downto 0)
+                             & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control readback, bit 7");
+            rd32(plus(base, x"00000000"), x"11A53344", "read with fast miss and page mode off", 0);
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register");
+        end if;
 
         report "READ DATA MARGIN: worst " & time'image(worst_margin) & " before the CPU latch edge";
         report "WRITE DATA MARGIN: data stays at least " & time'image(wr_hold) & " after CAS (tDH " & time'image(tDH) & ")";
