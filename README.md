@@ -89,6 +89,16 @@ instead of two before the new row is opened.
 A build without page mode is possible (`PAGE_MODE=false`, see `build.sh`).
 Bits 0 and 7 then always read back 0.
 
+### Power-up
+
+`*PWRUP` only sets the control register to its defaults, which is what the
+specification says it does. On the A3000 this pin is the `_FAIL` net, which
+rises slowly after switching on (3.3 kΩ and 47 µF). The Commodore chip has a
+Schmitt trigger input for it and the CPLD has not, so ReRamsey samples the
+pin with the clock and resets nothing else with it. The DRAM state machine
+starts in its idle state when the CPLD powers up, and from any state it does
+not use it returns there on the next clock.
+
 ### Changing the settings
 
 `tools/ramsey/` has a Shell command for the Amiga that shows the register,
@@ -206,6 +216,8 @@ to be redone: `./floorplan.sh v1` or `./floorplan.sh v2` does that.
 
 `Logic/sim` has a testbench with models of the 68030, the DRAMs, Gary and the
 Super DMAC. The DRAM model checks the datasheet timing.
+`run_sim.sh` also puts the DRAM state machine into each of its unused states
+and checks that the RAM works afterwards.
 
 ```sh
 cd Logic/sim

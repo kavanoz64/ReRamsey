@@ -10,6 +10,10 @@
 --   delivers read data no earlier than tRAC/tCAC/tAA allow, through a 74F245
 --   delay
 -- * DMA model for the Super DMAC to check the address counter
+-- * PWRUP that goes up and down several times, as the slow _FAIL ramp of
+--   the A3000 may look to an input without Schmitt trigger
+-- * with KICK=1 (set by run_sim.sh, which makes the simulator do it): the
+--   DRAM state machine put into each of its unused state codes
 --
 -- Prints the number of clocks per access, the read data margin at the CPU
 -- latch edge and the write data hold margin at the DRAM. Ends with
@@ -32,7 +36,8 @@ entity tb_ramsey is
         D_NS      : integer := 20;     -- clock high to write data valid (68030-25: max 20, 68030-20: max 25)
         NEW_FW    : integer := 1;      -- 0: old firmware (no register/page/burst tests)
         DRAM_NS   : integer := 80;     -- DRAM speed grade (80 or 60)
-        PAGE      : integer := 1       -- 0: RAMSEY built with PAGE_MODE => false
+        PAGE      : integer := 1;      -- 0: RAMSEY built with PAGE_MODE => false
+        KICK      : integer := 0       -- 1: the simulator forces dut/state when kick_s(n) is set
     );
 end tb_ramsey;
 
@@ -86,6 +91,8 @@ architecture sim of tb_ramsey is
 
     shared variable errors : integer := 0;
     signal done : boolean := false;
+    signal dram_on : boolean := false;  -- the DRAM model checks (not in the first 500 ns)
+    signal kick_s : std_logic_vector(6 downto 1) := (others => '0');   -- see KICK
 
     procedure err(msg : string) is
     begin
@@ -196,7 +203,7 @@ begin
             end procedure;
         begin
             wait on RAS, CAS, MA, nWE;
-            if To_X01(PWRUP) /= '0' then
+            if dram_on then
 
             if MA /= ma_prev then
                 -- address hold checks
@@ -533,7 +540,25 @@ begin
         wait for 500 ns;
         wait until falling_edge(CLK);
         PWRUP <= '1';
+        dram_on <= true;
         idle(4);
+        if NEW_FW = 1 then
+            -- PWRUP is the _FAIL net of the A3000: an RC ramp that takes
+            -- milliseconds to cross the input threshold, so the input may see
+            -- it go up and down. Only the control register may notice. The
+            -- refresh keeps running, with clean cycles (the DRAM model looks).
+            r0 := ref_cnt;
+            for i in 0 to 23 loop
+                wait until rising_edge(CLK);
+                PWRUP <= '0' after 5 ns;
+                idle(1 + i mod 3);
+                PWRUP <= '1' after 5 ns;
+                idle(17 + i);
+            end loop;
+            if ref_cnt < r0 + 2 then
+                err("refresh stopped while PWRUP went up and down");
+            end if;
+        end if;
 
         if RSPEED = 1 then n_std := 5; else n_std := 4; end if;
         if RSPEED = 1 then ctl := "0010"; else ctl := "0000"; end if;
@@ -917,6 +942,39 @@ begin
                              & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control readback, bit 7");
             rd32(plus(base, x"00000000"), x"11A53344", "read with fast miss and page mode off", 0);
             wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register");
+        end if;
+
+        if NEW_FW = 1 then
+            -- PWRUP low with the RAM in use: the control register goes back
+            -- to its defaults, nothing else happens
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "010", "control: burst, before PWRUP");
+            wait until rising_edge(CLK);
+            PWRUP <= '0' after 5 ns;
+            idle(3);
+            PWRUP <= '1' after 5 ns;
+            idle(3);
+            rd8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register after PWRUP");
+            rd32(plus(base, x"00000000"), x"11A53344", "read after PWRUP", 0);
+        end if;
+
+        -- The six unused state codes: the simulator puts the state machine
+        -- into each of them for one clock edge (run_sim.sh). It has to be
+        -- back in S_IDLE right away: the RAM answers and is refreshed.
+        if NEW_FW = 1 and KICK = 1 then
+            for k in 1 to 6 loop
+                idle(3);
+                wait until rising_edge(CLK);
+                kick_s(k) <= '1';
+                wait until rising_edge(CLK);
+                kick_s(k) <= '0';
+                idle(4);
+                rd32(plus(base, x"00000000"), x"11A53344", "read after unused state code " & integer'image(k), 0);
+                wr32(plus(base, x"00000000"), x"11A53344", "write after unused state code " & integer'image(k), 0);
+            end loop;
+            r0 := ref_cnt;
+            idle(n_refp + 10);
+            if ref_cnt = r0 then err("no refresh after the unused state codes"); end if;
+            report "TIMING unused state codes: all six lead back to S_IDLE";
         end if;
 
         report "READ DATA MARGIN: worst " & time'image(worst_margin) & " before the CPU latch edge";

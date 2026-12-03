@@ -41,6 +41,14 @@
 --   and rises, with WE, on f3. Page miss: RAS high on f1, low again on f3
 --   (on f2 with fast page miss).
 --
+-- Power-up: *PWRUP only loads the control register, as the specification
+-- says. On the A3000 it is the _FAIL net: an RC ramp (3.3 kOhm, 47 uF) that
+-- takes milliseconds to cross the input threshold, and this CPLD has no
+-- Schmitt trigger. So it is sampled by one flip-flop (pw) and resets nothing
+-- asynchronously. The DRAM state machine has no reset at all: its flip-flops
+-- power up in S_IDLE, and from the six unused state codes it returns to
+-- S_IDLE on the next clock (ill).
+--
 -- Page mode differs from the Commodore chip in two points: a page miss at
 -- 16 MHz takes 6 clocks (5), and the Super DMAC never uses an open page. DMA
 -- cycles are always standard cycles, exactly as without page mode.
@@ -97,7 +105,7 @@ architecture Behavioral of RAMSEY is
     constant S_REF2 : st_t := "1110";
     constant S_REF3 : st_t := "1010";
     constant S_REF4 : st_t := "1000";   -- next: RAS high, CAS one clock later
-    signal state : st_t;
+    signal state : st_t := S_IDLE;
     attribute fsm_extract : string;
     attribute fsm_extract of state : signal is "no";
 
@@ -119,9 +127,9 @@ architecture Behavioral of RAMSEY is
     signal as_set : std_logic;            -- DMA cycle with AS low
 
     -- DRAM side
-    signal ras_r : std_logic_vector(3 downto 0);
+    signal ras_r : std_logic_vector(3 downto 0) := "1111";
     signal cas_r : std_logic_vector(3 downto 0) := "1111";
-    signal we_r, sterm_r, cback_r : std_logic;
+    signal we_r, sterm_r, cback_r : std_logic := '1';
     signal rowsel : std_logic := '1';
     signal row0 : std_logic;                     -- lowest row address bit
     signal row_l : std_logic_vector(20 downto 11);   -- A20..A12 and row0
@@ -133,6 +141,8 @@ architecture Behavioral of RAMSEY is
     signal n_idle, n_hit, n_miss, n_cl, term_go, beat_end : std_logic;
     signal whit : std_logic;                     -- write on a page hit, f1 to f2
     signal cas_ar : std_logic_vector(3 downto 0);  -- CAS low on the rising edge
+    signal ill : std_logic;                      -- unused state code: back to S_IDLE
+    signal pw : std_logic := '0';                -- PWRUP, sampled (active low)
     signal st_tgl : st_t;
 
     -- refresh
@@ -153,7 +163,7 @@ architecture Behavioral of RAMSEY is
     -- them into every equation that uses them (saves product terms)
     attribute KEEP : string;
     attribute KEEP of qas, miss_lo, miss_hi, stay, cb_ok, lanes, ras_sel, rcnt_end,
-                      n_idle, n_hit, n_miss, n_cl, whit,
+                      n_idle, n_hit, n_miss, n_cl, whit, ill,
                       reg_page, dma_hit, dma_hi, reg_sel, dma_sel, as_set : signal is "TRUE";
 
 begin
@@ -215,10 +225,19 @@ begin
     SIZE <= "ZZ" when nOWN = '1' else 'Z' & '0';   -- SIZE1 comes from the SDMAC
 
     ------------------------------------------------- control register (rising)
+    -- PWRUP is sampled on the falling edge and used half a clock later: a
+    -- slow or noisy edge on the pin reaches the register as whole clocks.
+    pw_proc: process(CLK)
+    begin
+        if falling_edge(CLK) then
+            pw <= PWRUP;
+        end if;
+    end process;
+
     cfg_proc: process(CLK)
     begin
         if rising_edge(CLK) then
-            if PWRUP = '0' then
+            if pw = '0' then
                 -- refresh rate 00 at 16 MHz, 01 at 25 MHz; RAM size from RSIZE
                 cfg <= "00" & SPEED & '0' & RSIZE & "000";
             -- The 68030 drives write data only after the S2 rising edge, so
@@ -445,7 +464,13 @@ begin
     -- RAS goes high: refresh closes the page, end of an access, end of a refresh
     n_cl   <= '1' when (state = S_OPEN and refreq = '1')
                     or (sterm_r = '0' and cback_r = '1' and stay = '0')
-                    or state = S_REF4 else '0';
+                    or state = S_REF4 or ill = '1' else '0';
+
+    -- The six state codes that are not used. Nothing leads into them, but a
+    -- disturbed clock at power-up might, and they have no way out by
+    -- themselves: the RAM would stay dead until the Amiga is switched off.
+    ill <= '1' when (state(3) = '1' and state(0) = '1')
+                 or state = "0101" or state = "0010" else '0';
     -- STERM (and CBACK) go low on this edge
     term_go <= '1' when (state = S_ACC1 and five = '0') or state = S_ACC2
                      or (state = S_BEAT and sterm_r = '1' and nAS = '0')
@@ -461,30 +486,30 @@ begin
     --   ACC1 -> ACC2 (5 clocks) | BEAT;  ACC2 -> BEAT | OPEN (hit write)
     --   BEAT -> BEAT (burst) | OPEN (page stays open) | PRE
     --   PRE  -> REF1 (refresh) | IDLE;  REF1 -> REF2 -> REF3 -> REF4 -> PRE
-    st_tgl(3) <= '1' when (state = S_PRE and refreq = '1') or state = S_REF4 else '0';
+    --   unused code -> IDLE: every bit that is set toggles
+    st_tgl(3) <= '1' when (state = S_PRE and refreq = '1') or state = S_REF4
+                       or (ill = '1' and state(3) = '1') else '0';
     st_tgl(2) <= '1' when (state = S_IDLE and refreq = '1')
                        or (n_hit = '1' and qas = '1' and RW = '0')
                        or (n_miss = '1' and qas = '1' and cfg_fast = '1')
                        or (state = S_ACC1 and five = '0') or state = S_ACC2
                        or (state = S_PRE and refreq = '0')
-                       or state = S_REF2 or state = S_REF4 else '0';
+                       or state = S_REF2 or state = S_REF4
+                       or (ill = '1' and state(2) = '1') else '0';
     st_tgl(1) <= '1' when state = S_ACC1
                        or (n_miss = '1' and qas = '1')
                        or (state = S_OPEN and refreq = '1')
                        or (beat_end = '1' and stay = '0')
-                       or state = S_REF1 or state = S_REF3 else '0';
+                       or state = S_REF1 or state = S_REF3
+                       or (ill = '1' and state(1) = '1') else '0';
     st_tgl(0) <= '1' when (n_idle = '1' and qas = '1') or (n_hit = '1' and qas = '1')
-                       or beat_end = '1' else '0';
+                       or beat_end = '1' or (ill = '1' and state(0) = '1') else '0';
 
-    mem_proc: process(CLK, PWRUP)
+    -- No reset, see "Power-up" at the top: the flip-flops power up in S_IDLE
+    -- with RAS, WE, STERM and CBACK high.
+    mem_proc: process(CLK)
     begin
-        if PWRUP = '0' then
-            state <= S_IDLE;
-            ras_r <= "1111";
-            we_r <= '1';
-            sterm_r <= '1';
-            cback_r <= '1';
-        elsif falling_edge(CLK) then
+        if falling_edge(CLK) then
             state <= state xor st_tgl;
 
             ------------------------------------------------------------ RAS
@@ -543,10 +568,10 @@ begin
     cas_gen: for i in 0 to 3 generate
         cas_ar(i) <= whit and CLK and not lanes(i);
 
-        -- No PWRUP input: the flip-flops power up as 1, and S_IDLE, where
-        -- PWRUP holds the state machine, sets them as well. That and the
-        -- late rise after a refresh keep CAS at the six product terms it had
-        -- before (v1: the CAS and RAS function block has none to spare).
+        -- No reset: the flip-flops power up as 1, and S_IDLE sets them as
+        -- well. That and the late rise after a refresh keep CAS at the six
+        -- product terms it had before (v1: the CAS and RAS function block
+        -- has none to spare).
         cas_proc: process(CLK, cas_ar)
         begin
             if cas_ar(i) = '1' then
