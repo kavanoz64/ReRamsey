@@ -11,6 +11,10 @@
 # different settings until the fitter accepts one. The new lines end up at the
 # end of the pin file, and RAMSEY_<variant>.jed is built.
 #
+# The report of a failed fit can lack the macrocells the fitter did not
+# place. When a later try lists more of them, the script goes on from that
+# report.
+#
 # Needs python3 here and ISE as for build.sh.
 
 set -uo pipefail
@@ -40,10 +44,13 @@ if good; then
 fi
 [[ -f build/$v/RAMSEY.rpt ]] || { echo "no fitter report, see ./build.sh $v" >&2; exit 1; }
 cp "build/$v/RAMSEY.rpt" "$rpt"
+listed=$(python3 "$here/floorplan.py" "$rpt" count) || exit 1
 
-# inputs per function block, random seed, product terms per function block
-for try in "47 1 68" "48 2 70" "47 3 72" "48 4 72" "49 5 70" "46 6 70" "48 7 68" "49 8 72"; do
-    echo "=== $v: floorplan with $try"
+# inputs per function block to aim for, random seed, product terms per
+# function block, inputs per function block at most
+for try in "47 1 68 52" "48 2 70 52" "46 3 70 51" "48 4 72 53" "47 5 68 52" "46 6 72 51" \
+           "47 7 70 52" "48 8 70 53" "45 9 74 51" "46 10 66 52" "45 11 72 50" "48 12 74 52"; do
+    echo "=== $v: floorplan with $try ($listed macrocells)"
     # shellcheck disable=SC2086
     python3 "$here/floorplan.py" "$rpt" $try > "$plain.fp" || exit 1
     cat "$plain" "$plain.fp" > "$ucf"
@@ -52,6 +59,13 @@ for try in "47 1 68" "48 2 70" "47 3 72" "48 4 72" "49 5 70" "46 6 70" "48 7 68"
         echo "=== $v: done -> RAMSEY_$v.ucf, RAMSEY_$v.jed"
         sed -n '/Mapped Resource Summary/,/FB1/p' "build/$v/RAMSEY.rpt" | sed -n '3,5p'
         exit 0
+    fi
+    if [[ -f build/$v/RAMSEY.rpt ]]; then
+        n=$(python3 "$here/floorplan.py" "build/$v/RAMSEY.rpt" count 2> /dev/null) || n=0
+        if (( n > listed )); then
+            cp "build/$v/RAMSEY.rpt" "$rpt"
+            listed=$n
+        fi
     fi
 done
 

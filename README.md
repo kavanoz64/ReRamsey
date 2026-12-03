@@ -197,10 +197,10 @@ file. Change settings there, not in the script.
 If ISE is not installed, `build.sh` runs it in a docker image instead. Set
 `ISE_IMAGE` to choose the image (default: `ise-14-7:latest`).
 
-The firmware nearly fills the CPLD. For the v1 board the pin file also says
-which function block each internal signal goes into, because the fitter does
-not find a placement by itself. After a change to `RAMSEY.vhd` this placement
-may have to be redone: `./floorplan.sh v1` does that.
+The firmware nearly fills the CPLD. The pin files also say which function
+block each internal signal goes into, because the fitter does not find a
+placement by itself. After a change to `RAMSEY.vhd` this placement may have
+to be redone: `./floorplan.sh v1` or `./floorplan.sh v2` does that.
 
 ### Simulation
 
