@@ -10,13 +10,17 @@
 --   delivers read data no earlier than tRAC/tCAC/tAA allow, through a 74F245
 --   delay
 -- * DMA model for the Super DMAC to check the address counter
+-- * Super Buster as bus master for a Zorro III card (A4091/A4092 DMA): reads
+--   with AS held low after the termination, as long as the card takes to
+--   latch the data
 -- * PWRUP that goes up and down several times, as the slow _FAIL ramp of
 --   the A3000 may look to an input without Schmitt trigger
 -- * with KICK=1 (set by run_sim.sh, which makes the simulator do it): the
 --   DRAM state machine put into each of its unused state codes
 --
 -- Prints the number of clocks per access, the read data margin at the CPU
--- latch edge and the write data hold margin at the DRAM. Ends with
+-- latch edge, how many reads keep their data past that edge and the write
+-- data hold margin at the DRAM. Ends with
 -- "TB RESULT: PASS" or "TB RESULT: FAIL (n errors)".
 ----------------------------------------------------------------------------------
 library IEEE;
@@ -57,9 +61,20 @@ architecture sim of tb_ramsey is
     constant tDS  : time := 0 ns;   constant tREF : time := 15625 ns;
     constant tDH  : time := 15 ns;  constant tWCH : time := 15 ns;
     constant tRSH : time := DRAM_NS * 250 ps;
+    constant tCRP : time := 10 ns;      -- CAS high before RAS low (not a refresh)
     constant tRASmax : time := 10 us;   -- also the longest time a page may stay open
     constant tBUF : time := 6 ns;   -- 74F245
     constant tSU_CPU : time := 2 ns; -- 68030 #27 data in to clock low
+
+    -- When the 68030 takes its write data away, counted from the falling
+    -- edge that ends the cycle: 15 ns, but not before AS has been high for
+    -- 5 ns (#25, 25 MHz). That is earlier than the chip really does it: #53
+    -- keeps the data until 2 ns after the next rising edge.
+    function d_gone return time is
+    begin
+        if (ASN_NS + 5) * 1 ns > 15 ns then return (ASN_NS + 5) * 1 ns; end if;
+        return 15 ns;
+    end function;
 
     signal CLK, CLK90 : std_logic := '0';
     signal A : std_logic_vector(31 downto 0);
@@ -236,6 +251,7 @@ begin
                             cbr := true;
                             ref_cnt <= ref_cnt + 1;
                             if now - t_cas_fall < tCSR then terr("tCSR violated"); end if;
+                            if CAS /= "0000" then terr("CBR refresh with CAS high on a byte lane"); end if;
                             if nWE /= '1' then terr("WE low during CBR refresh (WCBR test mode)"); end if;
                             if not first_ref and now - t_ref_last > tREF then
                                 terr("refresh interval " & time'image(now - t_ref_last) & " > 15.625 us");
@@ -245,6 +261,11 @@ begin
                         else
                             cbr := false;
                             if now - t_ma < 0 ns then terr("tASR violated"); end if;
+                            for l in 0 to 3 loop
+                                if now - t_cas_rise_l(l) < tCRP then
+                                    terr("tCRP violated (CAS high for " & time'image(now - t_cas_rise_l(l)) & " before RAS)");
+                                end if;
+                            end loop;
                             row := MA;
                         end if;
                     elsif ras_prev(b) = '0' and RAS(b) = '1' then
@@ -313,6 +334,9 @@ begin
                     end if;
                 elsif cas_prev(l) = '0' and CAS(l) = '1' then
                     if now - t_cas_fall_l(l) < tCAS and not cbr then terr("tCAS violated"); end if;
+                    if now - t_cas_fall_l(l) > tRASmax then
+                        terr("CAS low for " & time'image(now - t_cas_fall_l(l)) & " (max 10 us)");
+                    end if;
                     t_cas_rise_l(l) := now;
                     ram_D(l * 8 + 7 downto l * 8) <= (others => 'Z') after 3 ns;
                 end if;
@@ -357,6 +381,8 @@ begin
         variable a_dly : time := A_NS * 1 ns;    -- clock high to address valid
         variable as_dly : time := AS_NS * 1 ns;  -- clock low to AS asserted
         variable dma_clocks : integer;       -- length of the last DMA cycle, 0: with a refresh
+        variable n_last, n_held : integer := 0;  -- RAM reads, and those still on the bus half a clock later
+        variable z_res : integer;            -- last Buster read: 0 good, 1 bad, 2 a refresh got in the way
 
         -- one 68030 bus cycle. burst: number of long words requested (1 or 4)
         procedure cycle(addr : std_logic_vector(31 downto 0);
@@ -434,9 +460,15 @@ begin
             end loop;
             cpu_AS <= '1' after ASN_NS * 1 ns;
             cpu_CBREQ <= '1' after ASN_NS * 1 ns;
-            cpu_D <= (others => 'Z') after 15 ns;
+            cpu_D <= (others => 'Z') after d_gone;
             wait until rising_edge(CLK);                         -- next S0
             clocks := (now - t0) / TCLK;
+            -- last long word of a RAM read: still on the bus half a clock
+            -- after the latch edge? (not when a refresh is waiting)
+            if rd and not term_async and beats > 0 then
+                n_last := n_last + 1;
+                if To_X01(DB) = lat then n_held := n_held + 1; end if;
+            end if;
             if not term_async and not quiet then
                 report "TIMING " & label_s & ": " & integer'image(clocks) & " clocks, "
                     & integer'image(beats) & " long word(s)";
@@ -510,6 +542,90 @@ begin
             if ref_cnt /= ref0 then dma_clocks := 0; end if;
         end procedure;
 
+        -- One local bus cycle of Super Buster as bus master for a Zorro III
+        -- card (A4091/A4092 DMA), with the timing of ReBuster's
+        -- ACCESS_Z3_TO_CPU: address, SIZ, R/W and write data on a rising
+        -- edge, AS on the next falling edge, STERM sampled on rising edges.
+        -- On the falling edge behind the STERM a write ends. A read does
+        -- not: there Buster asserts DTACK to the card, keeps AS low and
+        -- passes the data bus on, unlatched, until the card has taken the
+        -- data and released FCS. So the read data has to stay on the bus for
+        -- as long as AS is low. (The A4092 gives its 53C710 the STERM on a
+        -- 25 MHz clock of its own: the chip latches 40..80 ns after DTACK.)
+        -- hold_ns: from the DTACK edge to the falling edge on which Buster
+        -- takes AS away, rounded up to that edge. Result in z_res.
+        procedure zcycle(addr : std_logic_vector(31 downto 0); rd : boolean;
+                         wdata, expect : std_logic_vector(31 downto 0);
+                         hold_ns : integer; l : string) is
+            variable n : integer := 0;
+            variable t_term : time;
+            variable ref0 : integer;
+            variable got : std_logic_vector(31 downto 0);
+            variable why : integer := 0;
+        begin
+            if not (CLK = '1' and CLK'last_event = 0 ns) then
+                wait until rising_edge(CLK);
+            end if;
+            ref0 := ref_cnt;
+            cpu_A <= addr after 10 ns; cpu_FC <= "101" after 10 ns; cpu_SIZE <= "00" after 10 ns;
+            if rd then
+                cpu_RW <= '1' after 10 ns;
+            else
+                cpu_RW <= '0' after 10 ns;
+                cpu_D <= wdata after 10 ns;
+            end if;
+            wait until falling_edge(CLK);
+            cpu_AS <= '0' after 8 ns;
+            loop
+                wait until rising_edge(CLK);
+                exit when To_X01(nSTERM) = '0';
+                n := n + 1;
+                if n > 40 then err(l & ": no termination"); exit; end if;
+            end loop;
+            wait until falling_edge(CLK);                       -- DTACK to the card
+            t_term := now;
+            z_res := 0;
+            if rd then
+                got := To_X01(DB);
+                if got /= expect then why := 1; end if;
+                if hold_ns > 0 then
+                    wait for hold_ns * 1 ns;
+                    if not (CLK = '0' and CLK'last_event = 0 ns) then
+                        wait until falling_edge(CLK);
+                    end if;
+                    if why = 0 and To_X01(DB) /= expect then
+                        why := 2;
+                        got := To_X01(DB);
+                    elsif why = 0 and DB'last_event < now - t_term then
+                        why := 3;
+                    end if;
+                end if;
+            end if;
+            n := (now - t_term) / TCLK;
+            cpu_AS <= '1' after 8 ns;
+            cpu_D <= (others => 'Z') after 15 ns;
+            wait until rising_edge(CLK);
+            if why /= 0 then
+                -- A refresh that is due waits for AS, for 64 clocks. Only
+                -- then does it end the hold: it follows within three clocks,
+                -- and the read says nothing.
+                idle(3);
+                if why /= 1 and hold_ns > 64 * TCLK_NS and ref_cnt /= ref0 then
+                    z_res := 2;
+                else
+                    z_res := 1;
+                    if why = 1 then
+                        err(l & ": read " & hex(got) & " expected " & hex(expect) & " at the termination");
+                    elsif why = 2 then
+                        err(l & ": data gone (" & hex(got) & " for " & hex(expect) & ") with AS still low, "
+                            & integer'image(n) & " clocks after the termination");
+                    else
+                        err(l & ": data changed while AS was held low for " & integer'image(n) & " clocks");
+                    end if;
+                end if;
+            end if;
+        end procedure;
+
         procedure check_dma_adr(expect : std_logic_vector(31 downto 0); l : string) is
         begin
             rd8(x"00DD000C", expect(31 downto 24), l & " byte 0");
@@ -529,6 +645,8 @@ begin
         variable ctl_f : std_logic_vector(3 downto 0);   -- ctl with fast page miss (bit 7)
         variable tested : boolean;
         variable wadr, wval : std_logic_vector(31 downto 0);
+        variable zmode : std_logic_vector(2 downto 0);   -- control register bits 2:0 for the Buster cycles
+        variable n_zok, n_zref : integer;
         -- upper control register bits: refresh rate for the clock (a page stays
         -- open until the next refresh, so 10 us at most), skip off
         variable ctl : std_logic_vector(3 downto 0);
@@ -928,6 +1046,65 @@ begin
                 rd32(plus(base, x"00000024"), x"B2B2B2B2", "page+DMA: data written by DMA", 0);
                 wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control: standard");
             end if;
+
+            ------------------------------------------ Zorro III bus master (Buster)
+            -- A read keeps its data on the bus until Buster takes AS away,
+            -- 0 to 8 clocks after the termination. Tried with nothing set,
+            -- with the burst bit (what Kickstart leaves behind where its
+            -- static column test passes) and with page mode. A refresh
+            -- that becomes due meanwhile waits.
+            quiet := true;
+            for m in 0 to 2 loop
+                case m is
+                    when 0 => zmode := "000";
+                    when 1 => zmode := "010";
+                    when others => zmode := "001";
+                end case;
+                wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & zmode, "control: for the Buster cycles");
+                n_zok := 0; n_zref := 0;
+                for i in 0 to 15 loop
+                    wadr := plus(base, std_logic_vector(to_unsigned(16#5000# + i * 4, 32)));
+                    wval := std_logic_vector(to_unsigned(16#7A000000# + m * 1048576 + i * 65793, 32));
+                    zcycle(wadr, false, wval, x"00000000", 0, "Buster write");
+                    zcycle(wadr, true, x"00000000", wval, (i mod 8) * TCLK_NS + (i / 8) * 13, "Buster read");
+                    if z_res = 0 then n_zok := n_zok + 1; elsif z_res = 2 then n_zref := n_zref + 1; end if;
+                    zcycle(wadr, true, x"00000000", wval, ((i + 3) mod 8) * TCLK_NS, "Buster read, back to back");
+                    if z_res = 0 then n_zok := n_zok + 1; elsif z_res = 2 then n_zref := n_zref + 1; end if;
+                    rd32(wadr, wval, "68030 read behind Buster cycles", 0);
+                end loop;
+                report "TIMING Buster reads, control bits " & hex('0' & zmode) & ": " & integer'image(n_zok)
+                    & " of 32 kept the data until AS went high";
+                if n_zok < 32 then
+                    err("Buster reads, control bits " & hex('0' & zmode) & ": only " & integer'image(n_zok) & " of 32 kept the data");
+                end if;
+            end loop;
+            wr8(x"00DE0003", ctl & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control: standard");
+            quiet := false;
+            -- A refresh becomes due while AS is held: it waits, the data
+            -- stays, and the refresh follows as soon as AS is gone. (The
+            -- cycle starts 40 clocks before a refresh is due, and AS is held
+            -- for 60 clocks.)
+            r0 := ref_cnt;
+            while ref_cnt = r0 loop idle(1); end loop;
+            idle(n_refp - 40);
+            r0 := ref_cnt;
+            zcycle(plus(base, x"00005000"), true, x"00000000", x"7A200000", 60 * TCLK_NS,
+                   "Buster read, AS held while a refresh is due");
+            if z_res /= 0 then err("Buster read, AS held while a refresh is due: data not kept"); end if;
+            if ref_cnt /= r0 then err("refresh did not wait for a Buster read"); end if;
+            idle(8);
+            if ref_cnt /= r0 + 1 then err("no refresh right behind a Buster read that made it wait"); end if;
+            rd32(plus(base, x"00005000"), x"7A200000", "read behind a Buster cycle with a waiting refresh", 0);
+            -- AS held for much longer: the refresh waits for 64 clocks and
+            -- then goes ahead, and the RAM works as before afterwards
+            r0 := ref_cnt;
+            while ref_cnt = r0 loop idle(1); end loop;
+            idle(n_refp - 40);
+            r0 := ref_cnt;
+            zcycle(plus(base, x"00005000"), true, x"00000000", x"7A200000", 200 * TCLK_NS,
+                   "Buster read, AS held for 200 clocks");
+            if ref_cnt = r0 then err("no refresh while Buster held AS low for 200 clocks"); end if;
+            rd32(plus(base, x"00005000"), x"7A200000", "read behind a long Buster cycle", 0);
         end if;
 
         ------------------------------------------ refresh keeps running
@@ -978,6 +1155,11 @@ begin
         end if;
 
         report "READ DATA MARGIN: worst " & time'image(worst_margin) & " before the CPU latch edge";
+        report "READ DATA MARGIN: " & integer'image(n_held) & " of " & integer'image(n_last)
+            & " RAM reads still on the bus half a clock after the latch edge";
+        if NEW_FW = 1 and n_held * 10 < n_last * 9 then
+            err("read data hold: only " & integer'image(n_held) & " of " & integer'image(n_last) & " RAM reads kept their data");
+        end if;
         report "WRITE DATA MARGIN: data stays at least " & time'image(wr_hold) & " after CAS (tDH " & time'image(tDH) & ")";
         report "WRITE DATA MARGIN: 74F245 on for at least " & time'image(wr_drive) & " after CAS";
         if errors = 0 then

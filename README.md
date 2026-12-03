@@ -7,7 +7,8 @@ socket on the mainboard.
 
 **Status:** the firmware passes a timing simulation of the fitted CPLD on both
 boards, at 16 and 25 MHz, with 256K and 1M DRAMs and with 80 ns and 60 ns
-parts. The testbench models an A3000 (68030, Gary, Super DMAC).
+parts. The testbench models an A3000: 68030, Gary, Super DMAC, and Super
+Buster as bus master for a Zorro III card.
 
 ## Features
 
@@ -88,6 +89,19 @@ instead of two before the new row is opened.
 
 A build without page mode is possible (`PAGE_MODE=false`, see `build.sh`).
 Bits 0 and 7 then always read back 0.
+
+### Read data after the access
+
+The read data stays on the bus after the 68030 has latched it: CAS of the
+last long word stays low until the bus master takes AS away. For the 68030
+that is one clock more (the Commodore chip holds CAS for three quarters of a
+clock), and no access takes longer for it.
+
+Super Buster needs this. As bus master for a Zorro III card, such as an A4091
+or A4092 doing DMA, it keeps AS low after the termination and passes the data
+on, unlatched, until the card has latched it. RAMSEY starts no new access in
+that time. A refresh that becomes due waits as well, for 64 clocks at most;
+after that it ends the hold.
 
 ### Power-up
 
@@ -214,8 +228,8 @@ to be redone: `./floorplan.sh v1` or `./floorplan.sh v2` does that.
 
 ### Simulation
 
-`Logic/sim` has a testbench with models of the 68030, the DRAMs, Gary and the
-Super DMAC. The DRAM model checks the datasheet timing.
+`Logic/sim` has a testbench with models of the 68030, the DRAMs, Gary, the
+Super DMAC and Super Buster. The DRAM model checks the datasheet timing.
 `run_sim.sh` also puts the DRAM state machine into each of its unused states
 and checks that the RAM works afterwards.
 

@@ -32,9 +32,15 @@
 -- Timing per access (edges are falling CPUCLK edges after AS was asserted):
 --   f1  RAS low                               r2  MA switches to the column
 --   f2  CAS low                               STERM low one clock before the
---   CPU latches data on the falling edge after STERM was recognised; CAS (and
---   RAS without page mode) rise on that edge. After RAS rises, it stays high
---   for at least two edges (80 ns at 25 MHz) before it is asserted again.
+--   CPU latches data on the falling edge after STERM was recognised (LAT). RAS
+--   rises on that edge (not with page mode). CAS of the last long word stays
+--   low until the bus master has taken AS away, so the data stays on the
+--   bus: one clock more for the 68030, longer for Super Buster, which as
+--   master for a Zorro III card keeps AS low until the card has latched the
+--   data. A refresh that is due waits for that, for 64 clocks at most. No
+--   access starts while a CAS is low.
+--   After RAS rises, it stays high for at least two edges (80 ns at 25 MHz)
+--   before it is asserted again.
 --   Page hit: STERM low on f1, with CAS (read) or WE (write). The 68030
 --   drives write data only after r1, too late for a CAS on f1, and takes it
 --   away after r3, too early for a CAS on f2. So CAS of a write falls on r2
@@ -141,7 +147,10 @@ architecture Behavioral of RAMSEY is
     signal n_idle, n_hit, n_miss, n_cl, term_go, beat_end : std_logic;
     signal whit : std_logic;                     -- write on a page hit, f1 to f2
     signal cas_ar : std_logic_vector(3 downto 0);  -- CAS low on the rising edge
+    signal hold : std_logic;                     -- last long word latched, AS still low
+    signal cas_up : std_logic;                   -- CAS high on this edge, whatever AS does
     signal ill : std_logic;                      -- unused state code: back to S_IDLE
+    signal rgo : std_logic;                      -- a refresh is due and all CAS are high
     signal pw : std_logic := '0';                -- PWRUP, sampled (active low)
     signal st_tgl : st_t;
 
@@ -163,7 +172,7 @@ architecture Behavioral of RAMSEY is
     -- them into every equation that uses them (saves product terms)
     attribute KEEP : string;
     attribute KEEP of qas, miss_lo, miss_hi, stay, cb_ok, lanes, ras_sel, rcnt_end,
-                      n_idle, n_hit, n_miss, n_cl, whit, ill,
+                      n_idle, n_hit, n_miss, n_cl, whit, cas_up, ill, rgo,
                       reg_page, dma_hit, dma_hi, reg_sel, dma_sel, as_set : signal is "TRUE";
 
 begin
@@ -458,13 +467,25 @@ begin
     -- States decoded once, from flip-flops only (and the page comparator).
     -- qas and nAS go straight to the flip-flops below, so AS still reaches
     -- them through two logic levels.
-    n_idle <= '1' when state = S_IDLE and refreq = '0' else '0';
-    n_hit  <= '1' when state = S_OPEN and refreq = '0' and miss_lo = '0' and miss_hi = '0' else '0';
-    n_miss <= '1' when state = S_OPEN and refreq = '0' and (miss_lo = '1' or miss_hi = '1') else '0';
+    -- No access starts while a CAS is still low: behind a read, CAS stays
+    -- low until the bus master has taken AS away (see hold).
+    n_idle <= '1' when state = S_IDLE and refreq = '0' and cas_r = "1111" else '0';
+    n_hit  <= '1' when state = S_OPEN and refreq = '0' and miss_lo = '0' and miss_hi = '0'
+                       and cas_r = "1111" else '0';
+    n_miss <= '1' when state = S_OPEN and refreq = '0' and (miss_lo = '1' or miss_hi = '1')
+                       and cas_r = "1111" else '0';
     -- RAS goes high: refresh closes the page, end of an access, end of a refresh
-    n_cl   <= '1' when (state = S_OPEN and refreq = '1')
+    n_cl   <= '1' when (state = S_OPEN and rgo = '1')
                     or (sterm_r = '0' and cback_r = '1' and stay = '0')
                     or state = S_REF4 or ill = '1' else '0';
+
+    -- A refresh starts when one is due and all CAS are high. Behind an
+    -- access, CAS stays low until AS is gone (hold), and the refresh waits
+    -- in S_PRE, S_IDLE or S_OPEN for that: one or two clocks for the 68030,
+    -- a few more for Super Buster. After 64 clocks cas_up ends the hold, so
+    -- a bus master that keeps AS low cannot stop the refresh. The refresh
+    -- counter runs on meanwhile: a late refresh does not delay the next.
+    rgo <= '1' when refreq = '1' and cas_r = "1111" else '0';
 
     -- The six state codes that are not used. Nothing leads into them, but a
     -- disturbed clock at power-up might, and they have no way out by
@@ -486,10 +507,11 @@ begin
     --   ACC1 -> ACC2 (5 clocks) | BEAT;  ACC2 -> BEAT | OPEN (hit write)
     --   BEAT -> BEAT (burst) | OPEN (page stays open) | PRE
     --   PRE  -> REF1 (refresh) | IDLE;  REF1 -> REF2 -> REF3 -> REF4 -> PRE
+    --   PRE with a refresh due that waits for CAS: stays
     --   unused code -> IDLE: every bit that is set toggles
-    st_tgl(3) <= '1' when (state = S_PRE and refreq = '1') or state = S_REF4
+    st_tgl(3) <= '1' when (state = S_PRE and rgo = '1') or state = S_REF4
                        or (ill = '1' and state(3) = '1') else '0';
-    st_tgl(2) <= '1' when (state = S_IDLE and refreq = '1')
+    st_tgl(2) <= '1' when (state = S_IDLE and rgo = '1')
                        or (n_hit = '1' and qas = '1' and RW = '0')
                        or (n_miss = '1' and qas = '1' and cfg_fast = '1')
                        or (state = S_ACC1 and five = '0') or state = S_ACC2
@@ -498,7 +520,7 @@ begin
                        or (ill = '1' and state(2) = '1') else '0';
     st_tgl(1) <= '1' when state = S_ACC1
                        or (n_miss = '1' and qas = '1')
-                       or (state = S_OPEN and refreq = '1')
+                       or (state = S_OPEN and rgo = '1')
                        or (beat_end = '1' and stay = '0')
                        or state = S_REF1 or state = S_REF3
                        or (ill = '1' and state(1) = '1') else '0';
@@ -565,6 +587,37 @@ begin
     -- after the clock: no glitch on f1 and none on f2.
     whit <= '1' when PAGE_MODE and state = S_ACC2 and sterm_r = '0' else '0';
 
+    -- CAS stays low behind the last long word of an access, so the read data
+    -- stays on the bus: until the bus master has taken AS away, one clock for
+    -- the 68030. The Commodore chip holds CAS for 3/4 of a clock there. Super
+    -- Buster needs it: as master for a Zorro III card it keeps AS low until
+    -- the card has latched the data, which it passes on unlatched.
+    --
+    -- hold is set on LAT and cleared by AS itself, not by a clock edge: the
+    -- 68030 takes AS away up to 18 ns after LAT, and CAS has to see that on
+    -- the next edge. Should it miss that edge, CAS rises one clock later and
+    -- the next access waits for it (n_idle, n_hit, n_miss).
+    hold_proc: process(CLK, nAS)
+    begin
+        if nAS = '1' then
+            hold <= '0';
+        elsif falling_edge(CLK) then
+            if sterm_r = '0' and cback_r = '1' then
+                hold <= '1';
+            end if;
+        end if;
+    end process;
+
+    -- CAS rises without waiting for AS:
+    --   on LAT, when another long word of a burst follows
+    --   while waiting (S_IDLE, S_OPEN, S_PRE) with a refresh that has been
+    --     due for 64 clocks (rcnt starts at 0 when it becomes due): the
+    --     refresh ends the hold
+    --   at the end of a refresh, with RAS
+    cas_up <= '1' when (sterm_r = '0' and state(2) = '1' and cback_r = '0')
+                    or (state(3) = '0' and state(0) = '0' and refreq = '1' and rcnt(6) = '1')
+                    or state = S_REF4 else '0';
+
     cas_gen: for i in 0 to 3 generate
         cas_ar(i) <= whit and CLK and not lanes(i);
 
@@ -581,15 +634,14 @@ begin
                     if ((state = S_ACC1 or state = S_ACC2) and lanes(i) = '0')
                        or (n_hit = '1' and qas = '1' and RW = '1')
                        or (state = S_BEAT and sterm_r = '1' and nAS = '0')
-                       or (state = S_PRE and refreq = '1') then
+                       or (state = S_PRE and rgo = '1') then
                         cas_r(i) <= '0';
                     end if;
-                -- high again: LAT (not the one of a page hit write, which is
-                -- in S_ACC2), or any of S_IDLE, S_OPEN and S_PRE: the clock
-                -- after a page hit write (S_OPEN) and the clock after a
-                -- refresh (S_PRE, one clock after RAS)
-                elsif (sterm_r = '0' and state(2) = '1')
-                      or (state(3) = '0' and state(0) = '0') then
+                -- high again: see cas_up, or in S_IDLE, S_OPEN and S_PRE as
+                -- soon as AS is high (hold). hold goes straight to these
+                -- flip-flops: through cas_up it would be too late for the
+                -- edge behind LAT.
+                elsif cas_up = '1' or (state(3) = '0' and state(0) = '0' and hold = '0') then
                     cas_r(i) <= '1';
                 end if;
             end if;
