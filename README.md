@@ -63,6 +63,10 @@ to be closed first. Page mode therefore only pays off when most accesses hit.
   every access, which fast page mode DRAMs accept as well. On a write to the
   open page, CAS falls in the middle of the access, on the rising clock edge:
   that is when the write data of the 68030 is valid.
+- Kickstart tests for static column DRAMs at every reset: it turns page mode
+  on, reads four long words from one page and leaves burst mode on if they
+  are right. With ReRamsey that test passes with fast page mode DRAMs as
+  well, so burst mode is on after booting with either kind.
 - The Super DMAC never uses an open page. An open page is closed before the
   first DMA cycle, and no page stays open behind one, so DMA cycles have the
   same timing as with page mode off.
@@ -88,7 +92,8 @@ instead of two before the new row is opened.
   only sets the bit on a ReRamsey.
 
 A build without page mode is possible (`PAGE_MODE=false`, see `build.sh`).
-Bits 0 and 7 then always read back 0.
+Bits 0 and 7 then always read back 0. Kickstart's static column test waits
+until bit 0 reads back as set, so an A3000 does not boot with such a build.
 
 ### Read data after the access
 
