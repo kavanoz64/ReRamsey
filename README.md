@@ -168,11 +168,8 @@ The board is a standard 2-layer PCB:
 | C1, C3 | 10 µF | 0805 |
 | C2 | 100 nF | 0805 |
 | C4–C7 | 100 nF | 0603 |
-| RN1 | 4.7 kΩ resistor array (JTAG pull-ups) | 4×0603 |
 | IC1 | PLCC-84 plug, see below | |
-| R1 | not fitted, the current firmware does not use it | 0603 |
 | J1 | not fitted, for pogo pins; a 1×6 2.54 mm header also fits | |
-| TP1 | test pad on CPLD pin 61, nothing to fit | |
 
 ### The plug
 
