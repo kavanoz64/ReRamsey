@@ -103,6 +103,26 @@ A build without page mode is possible (`PAGE_MODE=false`, see `build.sh`).
 Bits 0 and 7 then always read back 0. Kickstart's static column test waits
 until bit 0 reads back as set, so an A3000 does not boot with such a build.
 
+### Measured speed
+
+Throughput of the fast RAM on the motherboard in 10^6 byte/s, measured with
+`bustest` on an Amiga 3000 with a 68030 at 25 MHz and 60 ns fast page mode
+SIMMs:
+
+| Setting | Long word reads | Long word writes |
+|---------|----------------:|-----------------:|
+| Standard, 5 clocks | 11.6 | 15.3 |
+| Skip mode | 13.2 (+14%) | 18.6 (+22%) |
+| Skip mode and page mode | 15.3 (+32%) | 22.6 (+48%) |
+
+- A Commodore RAMSEY-07 in the same machine is as fast in standard mode
+  (11.7 and 15.3) and in skip mode (13.6 and 18.3). It gets no further with
+  these SIMMs, because its page mode needs static column DRAMs.
+- With the data burst of the 68030 switched on (`CPU DATABURST`), long word
+  reads reach 16.8. Reads with `movem` get slower, 13.1 instead of 16.0.
+- Fast page miss makes no measurable difference here: the test walks through
+  memory in order and misses a page only once every 4 KB.
+
 ### Read data after the access
 
 The read data stays on the bus after the 68030 has latched it: CAS of the
