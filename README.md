@@ -5,7 +5,15 @@ ReRamsey replaces RAMSEY, the DRAM controller of the Amiga 3000 and Amiga
 Xilinx XC95144XL CPLD. A PLCC-84 plug on its bottom side goes into the RAMSEY
 socket on the mainboard.
 
-**Status:** the firmware passes a timing simulation of the fitted CPLD on both
+**Status:** both boards run in a machine. The v2 board is in an Amiga 3000
+(68030 at 25 MHz, 16 MB of 60 ns fast page mode SIMMs): it boots AmigaOS 3.2
+from a cold start, and standard mode, skip mode, page mode, burst mode and
+fast page miss all work there. A v1 board runs in a second machine with a
+68030 and static column DRAMs, in standard mode and in page mode. Not tried
+on a machine yet: an Amiga 4000, accelerator boards, 16 MHz, 256K×4 DRAMs and
+80 ns DRAMs.
+
+The firmware also passes a timing simulation of the fitted CPLD on both
 boards, at 16 and 25 MHz, with 256K and 1M DRAMs and with 80 ns and 60 ns
 parts. The testbench models an A3000: 68030, Gary, Super DMAC, and Super
 Buster as bus master for a Zorro III card.
