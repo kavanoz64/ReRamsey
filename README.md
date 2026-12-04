@@ -156,9 +156,6 @@ Gerbers and drill files are in
 file for JLCPCB are next to it, the unpacked Gerber files in
 `KiCAD_v2/jlcpcb/gerber/`.
 
-`KiCAD_v2/production/` has older files, for the board that still had RN1, R1
-and TP1.
-
 The board is a standard 2-layer PCB:
 - 1.6 mm thick;
 - 0.15 mm minimum track width and spacing;
