@@ -17,6 +17,8 @@
 --   the A3000 may look to an input without Schmitt trigger
 -- * with KICK=1 (set by run_sim.sh, which makes the simulator do it): the
 --   DRAM state machine put into each of its unused state codes
+-- * with START=1 or 2: PWRUP high from the start, as after programming the
+--   CPLD in the running machine
 --
 -- Prints the number of clocks per access, the read data margin at the CPU
 -- latch edge, how many reads keep their data past that edge and the write
@@ -41,6 +43,8 @@ entity tb_ramsey is
         NEW_FW    : integer := 1;      -- 0: old firmware (no register/page/burst tests)
         DRAM_NS   : integer := 80;     -- DRAM speed grade (80 or 60)
         PAGE      : integer := 1;      -- 0: RAMSEY built with PAGE_MODE => false
+        START     : integer := 0;      -- 1, 2: PWRUP is high from the start (CPLD programmed in the
+                                       -- running machine); the clock starts low (1) or high (2)
         KICK      : integer := 0       -- 1: the simulator forces dut/state when kick_s(n) is set
     );
 end tb_ramsey;
@@ -76,7 +80,9 @@ architecture sim of tb_ramsey is
         return 15 ns;
     end function;
 
-    signal CLK, CLK90 : std_logic := '0';
+    constant CLK_START : std_logic_vector(0 to 2) := "001";
+    signal CLK : std_logic := CLK_START(START);
+    signal CLK90 : std_logic := '0';
     signal A : std_logic_vector(31 downto 0);
     signal FC : std_logic_vector(2 downto 0);
     signal SIZE : std_logic_vector(1 downto 0);
@@ -652,7 +658,7 @@ begin
         variable ctl : std_logic_vector(3 downto 0);
     begin
         nOWN <= '1';
-        PWRUP <= '0';
+        if START = 0 then PWRUP <= '0'; else PWRUP <= '1'; end if;
         cpu_AS <= '1'; cpu_RW <= '1'; cpu_CBREQ <= '1';
         cpu_A <= x"00F80000"; cpu_FC <= "101"; cpu_SIZE <= "00";
         wait for 500 ns;
@@ -660,6 +666,24 @@ begin
         PWRUP <= '1';
         dram_on <= true;
         idle(4);
+        if NEW_FW = 1 and START /= 0 then
+            -- The CPLD was programmed in the running machine: PWRUP has been
+            -- high all the time. The control register has its defaults all
+            -- the same, whichever clock edge came first.
+            t_blk := now;
+            if RSPEED = 1 then
+                rd8(x"00DE0003", "0010" & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register without PWRUP");
+                t_blk := t_blk + 238 * TCLK;
+            else
+                rd8(x"00DE0003", "0000" & std_logic_vector(to_unsigned(RSIZE_IN, 1)) & "000", "control register without PWRUP");
+                t_blk := t_blk + 154 * TCLK;
+            end if;
+            -- go on one refresh period later: the accesses that follow meet
+            -- the refresh cycles as they do with START = 0
+            while now < t_blk loop
+                idle(1);
+            end loop;
+        end if;
         if NEW_FW = 1 then
             -- PWRUP is the _FAIL net of the A3000: an RC ramp that takes
             -- milliseconds to cross the input threshold, so the input may see

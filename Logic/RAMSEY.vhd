@@ -53,7 +53,9 @@
 -- Schmitt trigger. So it is sampled by one flip-flop (pw) and resets nothing
 -- asynchronously. The DRAM state machine has no reset at all: its flip-flops
 -- power up in S_IDLE, and from the six unused state codes it returns to
--- S_IDLE on the next clock (ill).
+-- S_IDLE on the next clock (ill). pw starts at 0, so the first clock after
+-- the CPLD starts loads the register as well: when the CPLD is programmed in
+-- the running machine, PWRUP is high all the time.
 --
 -- Page mode differs from the Commodore chip in two points: a page miss at
 -- 16 MHz takes 6 clocks (5), and the Super DMAC never uses an open page. DMA
@@ -116,7 +118,7 @@ architecture Behavioral of RAMSEY is
     attribute fsm_extract of state : signal is "no";
 
     -- control register
-    signal cfg : std_logic_vector(7 downto 0);
+    signal cfg : std_logic_vector(7 downto 0) := (others => '0');
     alias  cfg_page  : std_logic is cfg(0);
     alias  cfg_burst : std_logic is cfg(1);
     alias  cfg_wrap  : std_logic is cfg(2);
@@ -234,11 +236,14 @@ begin
     SIZE <= "ZZ" when nOWN = '1' else 'Z' & '0';   -- SIZE1 comes from the SDMAC
 
     ------------------------------------------------- control register (rising)
-    -- PWRUP is sampled on the falling edge and used half a clock later: a
-    -- slow or noisy edge on the pin reaches the register as whole clocks.
+    -- PWRUP is sampled and used one clock later: a slow or noisy edge on the
+    -- pin reaches the register as whole clocks. pw is clocked on the same
+    -- edge as the register, so the 0 it starts with is still there at the
+    -- first rising edge, whichever clock edge comes first after the CPLD has
+    -- started.
     pw_proc: process(CLK)
     begin
-        if falling_edge(CLK) then
+        if rising_edge(CLK) then
             pw <= PWRUP;
         end if;
     end process;

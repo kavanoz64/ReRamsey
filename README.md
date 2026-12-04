@@ -118,6 +118,10 @@ pin with the clock and resets nothing else with it. The DRAM state machine
 starts in its idle state when the CPLD powers up, and from any state it does
 not use it returns there on the next clock.
 
+The control register also takes its defaults when the CPLD itself starts,
+whatever `*PWRUP` does. That matters after programming the CPLD in the
+running machine, where `*PWRUP` stays high.
+
 ### Changing the settings
 
 `tools/ramsey/` has a Shell command for the Amiga that shows the register,
@@ -200,6 +204,8 @@ Pin 1 is the square pad, marked with a triangle on the silkscreen.
 2. Switch the Amiga on. This powers the CPLD.
 3. Program the JED file with a JTAG cable that works at 3.3 V, for example a
    Xilinx Platform Cable with iMPACT, or xc3sprog.
+4. Switch the Amiga off and on again. The pins of the CPLD are switched off
+   while it is programmed, so the DRAMs were not refreshed in that time.
 
 Pin 6 is the 3.3 V reference for the programmer. Do not feed power into it.
 
