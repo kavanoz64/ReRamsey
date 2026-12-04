@@ -151,8 +151,13 @@ different CPLD pins.
 
 ### PCB
 
-Gerbers and drill files are in `KiCAD_v2/production/ReRamsey.zip`. The BOM and
-placement file are next to it.
+Gerbers and drill files are in
+`KiCAD_v2/jlcpcb/production_files/GERBER-ReRamsey.zip`. The BOM and placement
+file for JLCPCB are next to it, the unpacked Gerber files in
+`KiCAD_v2/jlcpcb/gerber/`.
+
+`KiCAD_v2/production/` has older files, for the board that still had RN1, R1
+and TP1.
 
 The board is a standard 2-layer PCB:
 - 1.6 mm thick;
