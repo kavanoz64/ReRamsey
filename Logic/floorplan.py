@@ -11,12 +11,18 @@ the inputs of every macrocell from the function block tables, and moves the
 buried macrocells between function blocks until no block needs more than
 MAX_INPUTS inputs. Macrocells that drive a pin stay where their pin is.
 
-    floorplan.py RAMSEY.rpt [MAX_INPUTS [SEED [MAX_PTERMS]]]
+    floorplan.py RAMSEY.rpt [MAX_INPUTS [SEED [MAX_PTERMS [HARD_INPUTS]]]]
+    floorplan.py RAMSEY.rpt count
 
     MAX_INPUTS  inputs per function block to aim for (default 47)
     SEED        random seed, the same seed gives the same result (default 1)
     MAX_PTERMS  product terms per function block to aim for (default 68);
                 a block whose pin macrocells need more gets a little extra
+    HARD_INPUTS inputs per function block that no block may exceed (default
+                52). A block whose pin macrocells need nearly that many gets
+                fewer macrocells instead.
+    count       only print how many macrocells the report lists. The report
+                of a failed fit can lack the ones the fitter did not place.
 
 Output: one 'NET "name" LOC = "FBn";' line per buried macrocell on stdout, the
 resulting inputs per function block on stderr. floorplan.sh runs the whole
@@ -30,6 +36,7 @@ import sys
 FBS = ['FB%d' % i for i in range(1, 9)]
 MACROCELLS = 18
 WIDE = 10       # product terms from which a function counts as wide
+WIDE_COST = 150
 
 
 def parse(path):
@@ -71,9 +78,13 @@ def main():
     sig = parse(sys.argv[1])
     if not sig:
         sys.exit('no function block tables found in ' + sys.argv[1])
+    if sys.argv[2:3] == ['count']:
+        print(len(sig))
+        return
     max_in = int(sys.argv[2]) if len(sys.argv) > 2 else 47
     rnd = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 1)
     max_pt = int(sys.argv[4]) if len(sys.argv) > 4 else 68
+    hard_in = int(sys.argv[5]) if len(sys.argv) > 5 else 52
 
     fixed = {n: s['fb'] for n, s in sig.items() if s['pin']}
     # product terms of the pin macrocells: a block cannot have fewer
@@ -103,9 +114,11 @@ def main():
             n = len(ins[f])
             c += n * n * 0.01
             c += max(0, n - max_in) * 50
+            c += max(0, n - hard_in) * 2000
+            c += max(0, cells[f] - MACROCELLS) * 5000
             # a wide function borrows product terms from its neighbours; the
-            # fitter needs a spare macrocell to arrange that
-            c += max(0, cells[f] - (MACROCELLS - min(wide[f], 2))) * 1000
+            # fitter does that more easily with a spare macrocell
+            c += max(0, cells[f] - (MACROCELLS - min(wide[f], 2))) * WIDE_COST
             c += max(0, pts[f] - max(max_pt, pin_pts[f] + 6)) * 40
         return c
 

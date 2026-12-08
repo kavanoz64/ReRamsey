@@ -5,9 +5,18 @@ ReRamsey replaces RAMSEY, the DRAM controller of the Amiga 3000 and Amiga
 Xilinx XC95144XL CPLD. A PLCC-84 plug on its bottom side goes into the RAMSEY
 socket on the mainboard.
 
-**Status:** the firmware passes a timing simulation of the fitted CPLD on both
+**Status:** both boards run in a machine. The v2 board is in an Amiga 3000
+(68030 at 25 MHz, 16 MB of 60 ns fast page mode SIMMs): it boots AmigaOS 3.2
+from a cold start, and standard mode, skip mode, page mode, burst mode and
+fast page miss all work there. A v1 board runs in a second machine with a
+68030 and static column DRAMs, in standard mode and in page mode. Not tried
+on a machine yet: an Amiga 4000, accelerator boards, 16 MHz, 256K×4 DRAMs and
+80 ns DRAMs.
+
+The firmware also passes a timing simulation of the fitted CPLD on both
 boards, at 16 and 25 MHz, with 256K and 1M DRAMs and with 80 ns and 60 ns
-parts. The testbench models an A3000 (68030, Gary, Super DMAC).
+parts. The testbench models an A3000: 68030, Gary, Super DMAC, and Super
+Buster as bus master for a Zorro III card.
 
 ## Features
 
@@ -62,6 +71,10 @@ to be closed first. Page mode therefore only pays off when most accesses hit.
   every access, which fast page mode DRAMs accept as well. On a write to the
   open page, CAS falls in the middle of the access, on the rising clock edge:
   that is when the write data of the 68030 is valid.
+- Kickstart tests for static column DRAMs at every reset: it turns page mode
+  on, reads four long words from one page and leaves burst mode on if they
+  are right. With ReRamsey that test passes with fast page mode DRAMs as
+  well, so burst mode is on after booting with either kind.
 - The Super DMAC never uses an open page. An open page is closed before the
   first DMA cycle, and no page stays open behind one, so DMA cycles have the
   same timing as with page mode off.
@@ -87,7 +100,55 @@ instead of two before the new row is opened.
   only sets the bit on a ReRamsey.
 
 A build without page mode is possible (`PAGE_MODE=false`, see `build.sh`).
-Bits 0 and 7 then always read back 0.
+Bits 0 and 7 then always read back 0. Kickstart's static column test waits
+until bit 0 reads back as set, so an A3000 does not boot with such a build.
+
+### Measured speed
+
+Throughput of the fast RAM on the motherboard in 10^6 byte/s, measured with
+`bustest` on an Amiga 3000 with a 68030 at 25 MHz and 60 ns fast page mode
+SIMMs:
+
+| Setting | Long word reads | Long word writes |
+|---------|----------------:|-----------------:|
+| Standard, 5 clocks | 11.6 | 15.3 |
+| Skip mode | 13.2 (+14%) | 18.6 (+22%) |
+| Skip mode and page mode | 15.3 (+32%) | 22.6 (+48%) |
+
+- A Commodore RAMSEY-07 in the same machine is as fast in standard mode
+  (11.7 and 15.3) and in skip mode (13.6 and 18.3). It gets no further with
+  these SIMMs, because its page mode needs static column DRAMs.
+- With the data burst of the 68030 switched on (`CPU DATABURST`), long word
+  reads reach 16.8. Reads with `movem` get slower, 13.1 instead of 16.0.
+- Fast page miss makes no measurable difference here: the test walks through
+  memory in order and misses a page only once every 4 KB.
+
+### Read data after the access
+
+The read data stays on the bus after the 68030 has latched it: CAS of the
+last long word stays low until the bus master takes AS away. For the 68030
+that is one clock more (the Commodore chip holds CAS for three quarters of a
+clock), and no access takes longer for it.
+
+Super Buster needs this. As bus master for a Zorro III card, such as an A4091
+or A4092 doing DMA, it keeps AS low after the termination and passes the data
+on, unlatched, until the card has latched it. RAMSEY starts no new access in
+that time. A refresh that becomes due waits as well, for 64 clocks at most;
+after that it ends the hold.
+
+### Power-up
+
+`*PWRUP` only sets the control register to its defaults, which is what the
+specification says it does. On the A3000 this pin is the `_FAIL` net, which
+rises slowly after switching on (3.3 kΩ and 47 µF). The Commodore chip has a
+Schmitt trigger input for it and the CPLD has not, so ReRamsey samples the
+pin with the clock and resets nothing else with it. The DRAM state machine
+starts in its idle state when the CPLD powers up, and from any state it does
+not use it returns there on the next clock.
+
+The control register also takes its defaults when the CPLD itself starts,
+whatever `*PWRUP` does. That matters after programming the CPLD in the
+running machine, where `*PWRUP` stays high.
 
 ### Changing the settings
 
@@ -118,8 +179,10 @@ different CPLD pins.
 
 ### PCB
 
-Gerbers and drill files are in `KiCAD_v2/production/ReRamsey.zip`. The BOM and
-placement file are next to it.
+Gerbers and drill files are in
+`KiCAD_v2/jlcpcb/production_files/GERBER-ReRamsey.zip`. The BOM and placement
+file for JLCPCB are next to it, the unpacked Gerber files in
+`KiCAD_v2/jlcpcb/gerber/`.
 
 The board is a standard 2-layer PCB:
 - 1.6 mm thick;
@@ -135,11 +198,8 @@ The board is a standard 2-layer PCB:
 | C1, C3 | 10 µF | 0805 |
 | C2 | 100 nF | 0805 |
 | C4–C7 | 100 nF | 0603 |
-| RN1 | 4.7 kΩ resistor array (JTAG pull-ups) | 4×0603 |
 | IC1 | PLCC-84 plug, see below | |
-| R1 | not fitted, the current firmware does not use it | 0603 |
 | J1 | not fitted, for pogo pins; a 1×6 2.54 mm header also fits | |
-| TP1 | test pad on CPLD pin 61, nothing to fit | |
 
 ### The plug
 
@@ -171,6 +231,8 @@ Pin 1 is the square pad, marked with a triangle on the silkscreen.
 2. Switch the Amiga on. This powers the CPLD.
 3. Program the JED file with a JTAG cable that works at 3.3 V, for example a
    Xilinx Platform Cable with iMPACT, or xc3sprog.
+4. Switch the Amiga off and on again. The pins of the CPLD are switched off
+   while it is programmed, so the DRAMs were not refreshed in that time.
 
 Pin 6 is the 3.3 V reference for the programmer. Do not feed power into it.
 
@@ -197,15 +259,17 @@ file. Change settings there, not in the script.
 If ISE is not installed, `build.sh` runs it in a docker image instead. Set
 `ISE_IMAGE` to choose the image (default: `ise-14-7:latest`).
 
-The firmware nearly fills the CPLD. For the v1 board the pin file also says
-which function block each internal signal goes into, because the fitter does
-not find a placement by itself. After a change to `RAMSEY.vhd` this placement
-may have to be redone: `./floorplan.sh v1` does that.
+The firmware nearly fills the CPLD. The pin files also say which function
+block each internal signal goes into, because the fitter does not find a
+placement by itself. After a change to `RAMSEY.vhd` this placement may have
+to be redone: `./floorplan.sh v1` or `./floorplan.sh v2` does that.
 
 ### Simulation
 
-`Logic/sim` has a testbench with models of the 68030, the DRAMs, Gary and the
-Super DMAC. The DRAM model checks the datasheet timing.
+`Logic/sim` has a testbench with models of the 68030, the DRAMs, Gary, the
+Super DMAC and Super Buster. The DRAM model checks the datasheet timing.
+`run_sim.sh` also puts the DRAM state machine into each of its unused states
+and checks that the RAM works afterwards.
 
 ```sh
 cd Logic/sim
